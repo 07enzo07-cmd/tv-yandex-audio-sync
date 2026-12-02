@@ -91,6 +91,8 @@ type volRequest struct {
 
 // VolumeWorker serializes all amixer calls into a single owner goroutine with
 // latest-value coalescing and 45 ms debounce to eliminate race conditions.
+// Mute and 0% TV volume never zero ALSA Master so Alice/Gemini remain audible;
+// station-rx silences its own playback stream by fading out and stopping aplay.
 type VolumeWorker struct {
 	mu      sync.Mutex
 	pending *volRequest
@@ -98,20 +100,44 @@ type VolumeWorker struct {
 	stopCh  chan struct{}
 	lastPct int
 	hasLast bool
+	applyFn func(tvVol, pct int) error
 }
 
 func NewVolumeWorker() *VolumeWorker {
+	return newVolumeWorkerWithApply(applyAmixerMaster)
+}
+
+func newVolumeWorkerWithApply(applyFn func(tvVol, pct int) error) *VolumeWorker {
 	vw := &VolumeWorker{
-		notify: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
+		notify:  make(chan struct{}, 1),
+		stopCh:  make(chan struct{}),
+		applyFn: applyFn,
 	}
 	go vw.loop()
 	return vw
 }
 
+func applyAmixerMaster(tvVol, pct int) error {
+	out, err := exec.Command("amixer", "set", "Master", fmt.Sprintf("%d%%", pct)).CombinedOutput()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[volume] amixer set Master %d%% failed: %v (%s)\n",
+			pct, err, strings.TrimSpace(string(out)))
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[volume] TV %d -> Station %d%%\n", tvVol, pct)
+	return nil
+}
+
 func (vw *VolumeWorker) Set(tvVol int, pct int, muted bool) {
-	if muted || pct < 0 {
-		pct = 0
+	if muted || pct <= 0 {
+		// Never zero ALSA Master: it is shared with Alice/mediad.
+		// Reset cached lastPct so unmuting re-applies TV volume even if the user
+		// changed Station volume locally while the TV was muted.
+		vw.mu.Lock()
+		vw.pending = nil
+		vw.hasLast = false
+		vw.mu.Unlock()
+		return
 	}
 	if pct > 100 {
 		pct = 100
@@ -121,7 +147,7 @@ func (vw *VolumeWorker) Set(tvVol int, pct int, muted bool) {
 		vw.mu.Unlock()
 		return
 	}
-	vw.pending = &volRequest{tvVol: tvVol, pct: pct, muted: muted}
+	vw.pending = &volRequest{tvVol: tvVol, pct: pct, muted: false}
 	vw.mu.Unlock()
 
 	select {
@@ -147,16 +173,10 @@ func (vw *VolumeWorker) loop() {
 		}
 
 		// Debounce 45 ms so rapid remote clicks coalesce to the latest value
-		// (except mute=true which applies immediately!)
-		vw.mu.Lock()
-		isMute := vw.pending != nil && vw.pending.muted
-		vw.mu.Unlock()
-		if !isMute {
-			select {
-			case <-vw.stopCh:
-				return
-			case <-time.After(45 * time.Millisecond):
-			}
+		select {
+		case <-vw.stopCh:
+			return
+		case <-time.After(45 * time.Millisecond):
 		}
 
 		vw.mu.Lock()
@@ -168,18 +188,9 @@ func (vw *VolumeWorker) loop() {
 		}
 		vw.lastPct = req.pct
 		vw.hasLast = true
+		applyFn := vw.applyFn
 		vw.mu.Unlock()
 
-		out, err := exec.Command("amixer", "set", "Master", fmt.Sprintf("%d%%", req.pct)).CombinedOutput()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[volume] amixer set Master %d%% failed: %v (%s)\n",
-				req.pct, err, strings.TrimSpace(string(out)))
-		} else {
-			if req.muted {
-				fmt.Fprintf(os.Stderr, "[volume] TV MUTED -> Station 0%%\n")
-			} else {
-				fmt.Fprintf(os.Stderr, "[volume] TV %d -> Station %d%%\n", req.tvVol, req.pct)
-			}
-		}
+		_ = applyFn(req.tvVol, req.pct)
 	}
 }

@@ -950,18 +950,19 @@ func main() {
 
 			// Update volume via serialized worker (and atomic pct for hw:0,0 software volume)
 			atomic.StoreInt64(&atomicTvVol, int64(pkt.TvVol))
+			mutedOrZero := pkt.IsMuted || pkt.StationVolPct <= 0
 			volPct := pkt.StationVolPct
-			if pkt.IsMuted {
+			if mutedOrZero {
 				volPct = 0
 			}
 			atomic.StoreInt64(&atomicStationVolPct, int64(volPct))
 			volWorker.Set(pkt.TvVol, pkt.StationVolPct, pkt.IsMuted)
 
-			// Instant Mute handling (do not wait for 1.5s standby timeout!)
-			if pkt.IsMuted {
+			// Instant Mute / 0% volume handling: fade out and stop aplay without zeroing ALSA Master
+			if mutedOrZero {
 				if atomic.SwapInt64(&atomicIsMuted, 1) == 0 {
 					atomic.StoreInt32(&muteFadeReq, 1)
-					fmt.Fprintf(os.Stderr, "[station-rx] Instant Mute received -> fade-out & pause\n")
+					fmt.Fprintf(os.Stderr, "[station-rx] Instant Mute/0%% volume received -> fade-out & pause (ALSA Master preserved)\n")
 				}
 				continue
 			} else {
@@ -1103,7 +1104,7 @@ func main() {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		if atomic.LoadInt32(&acquireActive) != 0 || !player.IsRunning() {
+		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || !player.IsRunning() {
 			player.Stop()
 			continue
 		}

@@ -577,3 +577,43 @@ func TestHDMIRequiresConsensusAndProtectsCleanTarget(t *testing.T) {
 		t.Fatalf("mixed peak poisoned the clean TV measurement: %.1f", got)
 	}
 }
+
+func TestVolumeWorkerPreservesMasterOnMuteAndZero(t *testing.T) {
+	applied := make(chan int, 8)
+	vw := newVolumeWorkerWithApply(func(tvVol, pct int) error {
+		applied <- pct
+		return nil
+	})
+	defer vw.Stop()
+
+	// 1. Normal non-zero TV volume applies to Master
+	vw.Set(15, 45, false)
+	select {
+	case got := <-applied:
+		if got != 45 {
+			t.Fatalf("expected initial volume 45%%, got %d%%", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for initial volume apply")
+	}
+
+	// 2. Mute and 0% volume must NOT call amixer set Master 0%
+	vw.Set(15, 45, true)
+	vw.Set(0, 0, false)
+	select {
+	case got := <-applied:
+		t.Fatalf("expected no amixer call on mute/0%%, but got %d%%", got)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 3. Unmuting to the same 45% must re-apply because hasLast was cleared on mute
+	vw.Set(15, 45, false)
+	select {
+	case got := <-applied:
+		if got != 45 {
+			t.Fatalf("expected unmute re-apply 45%%, got %d%%", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for unmute volume re-apply")
+	}
+}
