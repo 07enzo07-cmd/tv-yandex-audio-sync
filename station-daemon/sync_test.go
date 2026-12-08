@@ -618,36 +618,7 @@ func TestVolumeWorkerPreservesMasterOnMuteAndZero(t *testing.T) {
 	}
 }
 
-func TestLiveTrackingIgnoresSmallSpkJitterAndBriefOverlap(t *testing.T) {
-	ctrl := NewSyncController(149, true, false)
-	now := time.Now()
-
-	// Matches moderate SpkLagMs jitter (±8 ms) with steady TvLagMs and a brief HOLD_OVERLAP in the middle.
-	seq := []AcousticResult{
-		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 170.0, SpkConf: 0.9, TvConf: 0.85, AcousticErr: -29.6},
-		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 176.0, SpkConf: 0.9, TvConf: 0.80, AcousticErr: -35.6},
-		{Valid: false, Status: "HOLD_OVERLAP", InOverlap: true, SpkLagMs: 165.0, SpkConf: 0.9},
-		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 169.0, SpkConf: 0.9, TvConf: 0.78, AcousticErr: -28.6},
-	}
-
-	var corrected bool
-	var nextDst int
-	for i, res := range seq {
-		var reacquire bool
-		nextDst, corrected, reacquire, _ = ctrl.EvaluateLiveSync(res, now.Add(time.Duration(i)*500*time.Millisecond), false)
-		if reacquire {
-			t.Fatalf("step %d: did not expect reacquire for moderate shift", i)
-		}
-		if i < 3 && corrected {
-			t.Fatalf("step %d: corrected too early to %d", i, nextDst)
-		}
-	}
-	if !corrected || nextDst != 137 {
-		t.Fatalf("expected smooth -12 ms correction to 137 ms, got dst=%d corrected=%t", nextDst, corrected)
-	}
-}
-
-func TestLiveTrackingRejectsSpkBurstSpikeAndAlsaBaseOutliers(t *testing.T) {
+func TestLiveTrackingRejectsSpkBurstSpike(t *testing.T) {
 	ctrl := NewSyncController(55, true, false)
 	now := time.Now()
 
@@ -660,67 +631,18 @@ func TestLiveTrackingRejectsSpkBurstSpikeAndAlsaBaseOutliers(t *testing.T) {
 			t.Fatalf("step %d (spk=%.1f): burst spike must not alter dst or reacquire (dst=%d changed=%t reacquire=%t)", i, spk, dst, changed, reacquire)
 		}
 	}
-
-	// UpdateMeasuredAlsaBase in dmix mode must reject outlier h > 38 ms so TargetQueueMs never collapses to 15 ms.
-	for i := 0; i < 10; i++ {
-		ctrl.UpdateMeasuredAlsaBase(95.0, 20.0) // h = 75 ms outlier
-	}
-	if q := ctrl.TargetQueueMs(); q < 25.0 {
-		t.Fatalf("outlier spk lag collapsed TargetQueueMs to %.1f ms", q)
-	}
 }
 
-func TestLiveTrackingTriggersReacquireOnWeakTvLargeShiftAndFailedAcquire(t *testing.T) {
+func TestAcquireRetryWhenStartupHasZeroSamples(t *testing.T) {
 	now := time.Now()
-
-	// 1. Distant WEAK_TV (5 steady checks with stable SpkLagMs) triggers clean REACQUIRE
 	ctrl := NewSyncController(149, true, false)
 	ctrl.EnterAcquire("stream_start")
 	ctrl.HandleAcquireTimeout(now)
+	ctrl.MarkAcquireNoSamples()
 	ctrl.MarkJoined()
-	weak := AcousticResult{
-		Valid: false, Status: "WEAK_TV", InOverlap: false,
-		TvLagMs: 53.5, SpkLagMs: 157.0, SpkConf: 0.9, AcousticErr: -103.5, RefRms: 0.08,
-	}
-	var triggered bool
-	var reason string
-	for i := 0; i < 5; i++ {
-		_, _, triggered, reason = ctrl.EvaluateLiveSync(weak, now.Add(time.Duration(6+i)*time.Second), false)
-	}
-	if !triggered || reason != "weak_tv_reacquire" {
-		t.Fatalf("expected weak_tv_reacquire after 5 steady weak observations, got triggered=%t reason=%s", triggered, reason)
-	}
-	// Cooldown suppresses immediate repeat
-	for i := 0; i < 6; i++ {
-		_, _, trig2, _ := ctrl.EvaluateLiveSync(weak, now.Add(time.Duration(15+i)*time.Second), false)
-		if trig2 {
-			t.Fatal("reacquire cooldown violated")
-		}
-	}
-
-	// 2. Large (>35 ms) TV_DETECTED spike verifies via REACQUIRE after 5 steady confirmations without moving dst blindly
-	ctrl2 := NewSyncController(63, true, false)
-	spike := AcousticResult{
-		Valid: true, Status: "TV_DETECTED", TvLagMs: 381.0, SpkLagMs: 63.6,
-		SpkConf: 0.9, TvConf: 0.8, AcousticErr: 317.4,
-	}
-	var dst2 int
-	for i := 0; i < 5; i++ {
-		dst2, _, triggered, reason = ctrl2.EvaluateLiveSync(spike, now.Add(time.Duration(i)*time.Second), false)
-	}
-	if !triggered || reason != "large_shift_reacquire" || dst2 != 63 {
-		t.Fatalf("expected large_shift_reacquire without changing dst=63, got triggered=%t reason=%s dst=%d", triggered, reason, dst2)
-	}
-
-	// 3. Startup ACQUIRE with zero samples retries once after 10s of active audio
-	ctrl3 := NewSyncController(149, true, false)
-	ctrl3.EnterAcquire("stream_start")
-	ctrl3.HandleAcquireTimeout(now)
-	ctrl3.MarkAcquireNoSamples()
-	ctrl3.MarkJoined()
 	hold := AcousticResult{Valid: false, Status: "HOLD_OVERLAP", InOverlap: true, SpkLagMs: 155, SpkConf: 0.9, RefRms: 0.05}
-	_, _, trigEarly, _ := ctrl3.EvaluateLiveSync(hold, now.Add(5*time.Second), false)
-	_, _, trigRetry, retryReason := ctrl3.EvaluateLiveSync(hold, now.Add(11*time.Second), false)
+	_, _, trigEarly, _ := ctrl.EvaluateLiveSync(hold, now.Add(5*time.Second), false)
+	_, _, trigRetry, retryReason := ctrl.EvaluateLiveSync(hold, now.Add(11*time.Second), false)
 	if trigEarly || !trigRetry || retryReason != "acquire_retry" {
 		t.Fatalf("expected acquire_retry at 11s only, got early=%t retry=%t reason=%s", trigEarly, trigRetry, retryReason)
 	}

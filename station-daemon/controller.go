@@ -18,10 +18,10 @@ const (
 	ltvCacheTTL     = 10 * time.Minute
 
 	// Standard dmix (1920/480 = 40ms buf, 10ms period) + aplay (1440/480 = 30ms buf) + 4KB pipe:
-	// Keep at least 20 ms queue headroom so normal Wi-Fi jitter does not starve dmix into xruns.
+	// H_min ≈ 25..40 ms (auto-calibrated live from SpkLag - q_ms), Q_min = 15 ms -> L_st_min = 40 ms
 	defaultAlsaBaseMs   = 25.0
-	defaultMinQMs       = 20.0
-	defaultMinStationMs = 45
+	defaultMinQMs       = 15.0
+	defaultMinStationMs = 40
 
 	// Direct ALSA playback retains a 5 ms period and leaves room for capture/network jitter.
 	hwPeriodMs          = 5
@@ -228,24 +228,12 @@ func (c *SyncController) TargetQueueMs() float64 {
 // UpdateMeasuredAlsaBase continuously auto-calibrates H_measured = SpkLagMs - curQMs
 // so TargetQueueMs() always achieves exact lst == dstMs with sub-millisecond accuracy.
 func (c *SyncController) UpdateMeasuredAlsaBase(spkLagMs, curQMs float64) {
-	if curQMs < 8.0 {
+	h := spkLagMs - curQMs
+	if h < 4.0 || h > 95.0 {
 		return
 	}
-	h := spkLagMs - curQMs
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.lowLatencyHwMode {
-		// Reject transient queue/burst spikes in dmix mode so TargetQueueMs never collapses to 15 ms.
-		if h < 12.0 || h > 38.0 {
-			return
-		}
-		c.alsaBaseMs = math.Max(20.0, math.Min(36.0, 0.15*h+0.85*c.alsaBaseMs))
-		c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
-		return
-	}
-	if h < 4.0 || h > 65.0 {
-		return
-	}
 	c.alsaBaseMs = 0.20*h + 0.80*c.alsaBaseMs
 	c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
 }
@@ -580,60 +568,23 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 	cooldownOk := c.lastLiveReacquireAt.IsZero() || now.Sub(c.lastLiveReacquireAt) >= liveReacquireCooldown
 
 	if !res.Valid {
-		c.trackMissCount++
-		if c.trackMissCount >= 3 {
-			c.trackPendingCount = 0
-			c.trackPendingSpkMs = 0
-			c.trackPendingErrSum = 0
+		c.trackPendingCount = 0
+		c.trackPendingSpkMs = 0
+		c.trackPendingErrSum = 0
+		// Only retry when startup ACQUIRE ended with zero observations.
+		if c.needsCleanReacquire && res.RefRms >= 0.008 && cooldownOk &&
+			!c.activeTrackStartAt.IsZero() && now.Sub(c.activeTrackStartAt) >= 10*time.Second {
+			c.needsCleanReacquire = false
+			c.lastLiveReacquireAt = now
+			c.state = StateReacquire
+			c.reason = "acquire_retry"
+			return c.dstMs, false, true, "acquire_retry"
 		}
-
-		err := res.AcousticErr - targetErrMs
-		if res.Status == "WEAK_TV" && res.SpkConf >= 0.55 && math.Abs(err) > 35.0 {
-			if c.weakPendingCount == 0 ||
-				math.Abs(c.weakPendingTVMs-res.TvLagMs) > 10.0 ||
-				math.Abs(c.weakPendingSpkMs-res.SpkLagMs) > 12.0 {
-				c.weakPendingCount = 0
-			}
-			c.weakPendingTVMs = res.TvLagMs
-			c.weakPendingSpkMs = res.SpkLagMs
-			c.weakPendingCount++
-			if c.weakPendingCount >= 5 && cooldownOk &&
-				(c.activeTrackStartAt.IsZero() || now.Sub(c.activeTrackStartAt) >= 6*time.Second) {
-				c.weakPendingCount = 0
-				c.trackPendingCount = 0
-				c.trackPendingErrSum = 0
-				c.lastLiveReacquireAt = now
-				c.state = StateReacquire
-				c.reason = "weak_tv_reacquire"
-				return c.dstMs, false, true, "weak_tv_reacquire"
-			}
-		} else {
-			if c.trackMissCount >= 3 {
-				c.weakPendingCount = 0
-				c.weakPendingSpkMs = 0
-			}
-			// Only retry when startup ACQUIRE ended with zero observations.
-			if c.needsCleanReacquire && res.RefRms >= 0.008 && cooldownOk &&
-				!c.activeTrackStartAt.IsZero() && now.Sub(c.activeTrackStartAt) >= 10*time.Second {
-				c.needsCleanReacquire = false
-				c.weakPendingCount = 0
-				c.trackPendingCount = 0
-				c.trackPendingErrSum = 0
-				c.lastLiveReacquireAt = now
-				c.state = StateReacquire
-				c.reason = "acquire_retry"
-				return c.dstMs, false, true, "acquire_retry"
-			}
-		}
-
 		c.state = StateHold
 		c.reason = "live_hold"
 		return c.dstMs, false, false, ""
 	}
 
-	c.weakPendingCount = 0
-	c.weakPendingSpkMs = 0
-	c.trackMissCount = 0
 	err := res.AcousticErr - targetErrMs
 	if math.Abs(err) <= 15.0 {
 		c.trackPendingCount = 0
@@ -645,54 +596,22 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 		return c.dstMs, false, false, ""
 	}
 
-	// Require BOTH TvLagMs (±10 ms) and SpkLagMs (±12 ms) to remain steady across confirmations
-	// so transient playback queue/burst spikes never trigger false adjustments or reacquires.
-	if c.trackPendingCount > 0 &&
-		(math.Abs(c.trackPendingTVMs-res.TvLagMs) > 10.0 ||
-			(res.SpkConf >= 0.55 && math.Abs(c.trackPendingSpkMs-res.SpkLagMs) > 12.0)) {
+	if math.Abs(c.trackPendingTVMs-res.TvLagMs) > 9 || math.Abs(c.trackPendingErrMs-err) > 9 {
 		c.trackPendingCount = 0
-		c.trackPendingErrSum = 0
 	}
-	c.trackPendingTVMs = res.TvLagMs
-	c.trackPendingSpkMs = res.SpkLagMs
-	c.trackPendingErrMs = err
-	c.trackPendingErrSum += err
+	c.trackPendingTVMs, c.trackPendingErrMs = res.TvLagMs, err
 	c.trackPendingCount++
-
-	avgErr := c.trackPendingErrSum / float64(c.trackPendingCount)
-	needCount := 3
-	if math.Abs(avgErr) > 35.0 {
-		needCount = 5
-	}
-	if c.trackPendingCount < needCount {
+	if c.trackPendingCount < 3 {
 		c.reason = "live_confirming"
 		return c.dstMs, false, false, ""
 	}
-
 	c.trackPendingCount = 0
-	c.trackPendingSpkMs = 0
-	c.trackPendingErrSum = 0
-
-	// Guard against large (>35 ms) mixed-audio spikes: verify with a brief clean REACQUIRE
-	// only after 5 steady confirmations with stable SpkLagMs.
-	if math.Abs(avgErr) > 35.0 {
-		if cooldownOk {
-			c.lastLiveReacquireAt = now
-			c.state = StateReacquire
-			c.reason = "large_shift_reacquire"
-			return c.dstMs, false, true, "large_shift_reacquire"
-		}
-		c.state = StateHold
-		c.reason = "large_shift_cooldown"
-		return c.dstMs, false, false, ""
-	}
-
 	c.validCount++
 	c.hasLtv = true
 	c.needsCleanReacquire = false
 	c.ltvBaseMs = res.TvLagMs - float64(c.dtvMs)
 	c.ltvAt, c.lastValidAt, c.lastConf, c.lastErrMs = now, now, res.TvConf, res.AcousticErr
-	step := int(math.Round(math.Max(-12, math.Min(12, avgErr))))
+	step := int(math.Round(math.Max(-12, math.Min(12, err))))
 	next := max(c.minStationMs, min(maxStationMs, c.dstMs+step))
 	changed := next != c.dstMs
 	c.dstMs = next

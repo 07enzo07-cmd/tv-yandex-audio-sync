@@ -452,9 +452,9 @@ type queuedFrame struct {
 // Retry a failed clean lock when programme audio becomes measurable. Room
 // estimates made while both speakers play do not count as a clean lock.
 const (
-	burstRecoveryDuration = 500 * time.Millisecond
-	// Trigger burst queue trimming only on genuine >130 ms stalls so ordinary Wi-Fi jitter does not cause drops/starvation.
-	burstGapThreshold = 130 * time.Millisecond
+	burstRecoveryDuration = 2 * time.Second
+	// Shorter bursts can drain the queue when TV speakers have low latency.
+	burstGapThreshold = 60 * time.Millisecond
 )
 
 func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
@@ -711,18 +711,18 @@ func main() {
 					atomic.StoreInt32(&acquireActive, 0)
 					continue
 				}
+				started := time.Now()
 				atomic.StoreInt32(&acquireActive, 1)
 				player.Stop()
 				drainQueue()
-				started := time.Now()
 				ctrl.EnterAcquire(reason)
 				acquireEpoch := atomic.LoadUint64(&playbackEpoch)
 				sendTelemetry(0)
 				fmt.Fprintf(os.Stderr, "[acquire] Started silent capture (%s)\n", reason)
 
 				acoustic.ResetAccumulator()
-				probeWindows := []int{500, 700, 750}
-				deadline := started.Add(2550 * time.Millisecond)
+				probeWindows := []int{420, 500, 480}
+				deadline := started.Add(1780 * time.Millisecond)
 				confirm := confirmTvWindows
 				hdmi := atomic.LoadInt32(&atomicLowLatFlag) != 0
 				if hdmi {
@@ -1145,7 +1145,7 @@ func main() {
 		fadeInMsLeft := 40.0 // 40 ms linear fade-in on JOIN
 		steadyWait := 25 * time.Millisecond
 		if syn3Stream.Load() {
-			steadyWait = 10 * time.Millisecond
+			steadyWait = 20 * time.Millisecond
 		}
 		if actualHw {
 			steadyWait = hwPeriodMs * time.Millisecond

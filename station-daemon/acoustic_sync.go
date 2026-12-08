@@ -832,9 +832,9 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 	}
 
 	spkLagSamples := res.SpkLagMs * 16.0
-	overlapSamples := 22.0 * 16.0
+	overlapSamples := overlapHalfMs * 16.0
 	if suppressed >= 2 {
-		overlapSamples = 14 * 16
+		overlapSamples = 8 * 16
 	}
 
 	best := -1
@@ -886,10 +886,6 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 		atomic.StoreInt64(&ae.lastErrTenthsMs, int64(math.Round(res.AcousticErr*10)))
 		atomic.StoreInt64(&ae.lastConfidence, int64(math.Round(res.TvConf*1000)))
 		atomic.StoreInt64(&ae.lastValidUnixMs, time.Now().UnixMilli())
-	} else if math.Abs(res.AcousticErr) > 25.0 && psr >= 4.0 && contrast >= 1.12 && peak > 0.001 {
-		// Distinct TV peak well outside the Station's near-field zone, weakened by concurrent playback.
-		res.InOverlap = false
-		res.Status = "WEAK_TV"
 	} else {
 		// No distinct TV peak outside overlap -> TV is likely within overlap zone (HOLD)
 		res.InOverlap = true
