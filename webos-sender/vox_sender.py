@@ -97,6 +97,7 @@ def load_config(path=DEFAULT_CONF_PATH):
         "vol_gamma": 1.0,
         "tv_delay_enabled": False,
         "tv_delay_max_ms": 50,
+        "dscp_ef": False,
     }
     if not path or not os.path.exists(path):
         return cfg
@@ -113,7 +114,7 @@ def load_config(path=DEFAULT_CONF_PATH):
                     cfg[k] = int(v)
                 elif k == "vol_gamma":
                     cfg[k] = float(v)
-                elif k == "tv_delay_enabled":
+                elif k in ("tv_delay_enabled", "dscp_ef"):
                     cfg[k] = v.lower() in ("1", "true", "yes")
     except Exception:
         pass
@@ -680,10 +681,11 @@ class VoxAudioSender:
     def run(self, max_duration_sec=None):
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF
-        except Exception:
-            pass
+        if self.cfg.get("dscp_ef", False):
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (optional)
+            except Exception:
+                pass
         self.sock.setblocking(False)
 
         # Initial synchronous volume query

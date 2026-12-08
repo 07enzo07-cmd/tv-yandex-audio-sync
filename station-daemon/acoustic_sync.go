@@ -94,6 +94,7 @@ type AcousticEstimator struct {
 	// Smoothed offset (refWritePos - micWritePos) between UDP reference stream and DMA clock
 	refOffsetEma float64
 	hasRefOffset bool
+	lastFeedNano int64
 }
 
 func NewAcousticEstimator() *AcousticEstimator {
@@ -117,24 +118,32 @@ func (ae *AcousticEstimator) ResetAccumulator() {
 // FeedUdpReferenceChunk48k records incoming UDP audio from TV into refRing monotonically.
 // Supports both 5 ms (960 B -> 80 samples @ 16 kHz) and 10 ms (1920 B -> 160 samples @ 16 kHz) chunks.
 // If isPLC is true, marks samples in refPlcRing so they are excluded from correlation.
-func (ae *AcousticEstimator) FeedUdpReferenceChunk48k(pcm []byte, isPLC bool) {
+// Returns true if the reference timeline had to be re-anchored to DMA clock.
+func (ae *AcousticEstimator) FeedUdpReferenceChunk48k(pcm []byte, isPLC bool) bool {
 	frames48 := len(pcm) / 4
 	nOut := frames48 / 3
 	if nOut <= 0 {
-		return
+		return false
 	}
 	dmaPos := atomic.LoadUint64(&ae.micWritePos)
+	nowNano := time.Now().UnixNano()
 
 	ae.refMu.Lock()
 	defer ae.refMu.Unlock()
 
+	dtNs := nowNano - ae.lastFeedNano
+	ae.lastFeedNano = nowNano
+
+	reanchored := false
 	if dmaPos > 0 {
 		diff := float64(int64(ae.refWritePos) - int64(dmaPos))
 		if !ae.hasRefOffset || math.Abs(diff) > 3200 { // Re-anchor only on stream start or >200 ms gap
 			ae.refWritePos = dmaPos
 			ae.refOffsetEma = 0
 			ae.hasRefOffset = true
-		} else {
+			reanchored = true
+		} else if dtNs >= int64(2*time.Millisecond) && dtNs <= int64(35*time.Millisecond) {
+			// Update clock offset EMA only during steady packet cadence so burst arrivals do not skew correlation.
 			ae.refOffsetEma = 0.05*diff + 0.95*ae.refOffsetEma
 		}
 	}
@@ -162,6 +171,7 @@ func (ae *AcousticEstimator) FeedUdpReferenceChunk48k(pcm []byte, isPLC bool) {
 		pos++
 	}
 	ae.refWritePos = pos
+	return reanchored
 }
 
 // StartPassiveDmaReader maps Amlogic AUGESOUND DMA rings (TODDR_A mics, TODDR_B loopback) read-only.
@@ -822,9 +832,9 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 	}
 
 	spkLagSamples := res.SpkLagMs * 16.0
-	overlapSamples := overlapHalfMs * 16.0
+	overlapSamples := 22.0 * 16.0
 	if suppressed >= 2 {
-		overlapSamples = 8 * 16
+		overlapSamples = 14 * 16
 	}
 
 	best := -1
@@ -876,6 +886,10 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 		atomic.StoreInt64(&ae.lastErrTenthsMs, int64(math.Round(res.AcousticErr*10)))
 		atomic.StoreInt64(&ae.lastConfidence, int64(math.Round(res.TvConf*1000)))
 		atomic.StoreInt64(&ae.lastValidUnixMs, time.Now().UnixMilli())
+	} else if math.Abs(res.AcousticErr) > 25.0 && psr >= 4.0 && contrast >= 1.12 && peak > 0.001 {
+		// Distinct TV peak well outside the Station's near-field zone, weakened by concurrent playback.
+		res.InOverlap = false
+		res.Status = "WEAK_TV"
 	} else {
 		// No distinct TV peak outside overlap -> TV is likely within overlap zone (HOLD)
 		res.InOverlap = true

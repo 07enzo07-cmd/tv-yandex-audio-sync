@@ -452,9 +452,9 @@ type queuedFrame struct {
 // Retry a failed clean lock when programme audio becomes measurable. Room
 // estimates made while both speakers play do not count as a clean lock.
 const (
-	burstRecoveryDuration = 2 * time.Second
+	burstRecoveryDuration = 700 * time.Millisecond
 	// Shorter bursts can drain the queue when TV speakers have low latency.
-	burstGapThreshold = 60 * time.Millisecond
+	burstGapThreshold = 80 * time.Millisecond
 )
 
 func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
@@ -711,18 +711,18 @@ func main() {
 					atomic.StoreInt32(&acquireActive, 0)
 					continue
 				}
-				started := time.Now()
 				atomic.StoreInt32(&acquireActive, 1)
 				player.Stop()
 				drainQueue()
+				started := time.Now()
 				ctrl.EnterAcquire(reason)
 				acquireEpoch := atomic.LoadUint64(&playbackEpoch)
 				sendTelemetry(0)
 				fmt.Fprintf(os.Stderr, "[acquire] Started silent capture (%s)\n", reason)
 
 				acoustic.ResetAccumulator()
-				probeWindows := []int{420, 500, 480}
-				deadline := started.Add(1780 * time.Millisecond)
+				probeWindows := []int{500, 700, 750}
+				deadline := started.Add(2550 * time.Millisecond)
 				confirm := confirmTvWindows
 				hdmi := atomic.LoadInt32(&atomicLowLatFlag) != 0
 				if hdmi {
@@ -830,8 +830,6 @@ func main() {
 				burst := burstRecoveryUntil.Load()
 				if time.Now().UnixNano() < burst {
 					if burst != lastHandledBurst {
-						acoustic.ResetAccumulator()
-						ctrl.ResetLiveTracking()
 						lastHandledBurst = burst
 					}
 					continue
@@ -854,7 +852,6 @@ func main() {
 				}
 				now := time.Now()
 				if syn3Stream.Load() && now.UnixNano()-atomic.LoadInt64(&lastPacketNano) >= int64(burstGapThreshold) {
-					ctrl.ResetLiveTracking()
 					continue
 				}
 				if ctrl.IsLowLatencyHwMode() {
@@ -868,12 +865,12 @@ func main() {
 					curQMs := float64(atomic.LoadInt64(&queuedBytes)+int64(player.PipeQueuedBytes())) / 192.0
 					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, curQMs)
 				}
-				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
+				newDst, corrected, needReacquire, reacquireReason := ctrl.EvaluateLiveSync(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
 				if corrected {
 					acoustic.ResetAccumulator()
 					fmt.Fprintf(os.Stderr, "[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
 				}
-				if res.Valid || res.SpkConf >= 0.55 {
+				if res.Valid || res.SpkConf >= 0.55 || res.Status == "WEAK_TV" {
 					fmt.Fprintf(os.Stderr, "[track] epoch=%d hw=%t spk=%.1f tv=%.1f err=%.1f psr=%.1f contrast=%.2f status=%s dst=%d\n",
 						atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.TvLagMs, res.AcousticErr, res.TvPsr, res.Contrast, res.Status, newDst)
 				}
@@ -881,6 +878,12 @@ func main() {
 					saveCalibratedDelay(newDst)
 				}
 				sendTelemetry(0)
+				if needReacquire {
+					fmt.Fprintf(os.Stderr, "[live-sync] requesting clean reacquire (%s)\n", reacquireReason)
+					atomic.StoreInt32(&acquireActive, 1)
+					atomic.AddUint64(&playbackEpoch, 1)
+					triggerAcquire(reacquireReason)
+				}
 			}
 		}
 	}()
@@ -1010,7 +1013,9 @@ func main() {
 					atomic.AddUint64(&plcFrames, 1)
 				}
 				// Feed monotonic reference ring (PLC frames marked so correlator ignores them)
-				acoustic.FeedUdpReferenceChunk48k(rp.PCM, rp.IsPLC)
+				if acoustic.FeedUdpReferenceChunk48k(rp.PCM, rp.IsPLC) {
+					acoustic.ResetAccumulator()
+				}
 
 				// Only enqueue for playback when not in silent ACQUIRE
 				if atomic.LoadInt32(&acquireActive) == 0 {

@@ -617,3 +617,109 @@ func TestVolumeWorkerPreservesMasterOnMuteAndZero(t *testing.T) {
 		t.Fatal("timed out waiting for unmute volume re-apply")
 	}
 }
+
+func TestLiveTrackingIgnoresSpkJitterAndBriefOverlap(t *testing.T) {
+	ctrl := NewSyncController(149, true, false)
+	now := time.Now()
+
+	// Matches real log: TvLagMs stays ~140.4 ms while SpkLagMs jitters from 174.9 -> 183.1 -> 162.4 ms,
+	// with a brief HOLD_OVERLAP in the middle. Must not reset pending confirmations!
+	seq := []AcousticResult{
+		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 174.9, SpkConf: 0.9, TvConf: 0.85, AcousticErr: -34.5},
+		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 183.1, SpkConf: 0.9, TvConf: 0.80, AcousticErr: -42.7},
+		{Valid: false, Status: "HOLD_OVERLAP", InOverlap: true, SpkLagMs: 165.0, SpkConf: 0.9},
+		{Valid: true, Status: "TV_DETECTED", TvLagMs: 140.4, SpkLagMs: 162.4, SpkConf: 0.9, TvConf: 0.78, AcousticErr: -22.0},
+	}
+
+	var corrected bool
+	var nextDst int
+	for i, res := range seq {
+		var reacquire bool
+		nextDst, corrected, reacquire, _ = ctrl.EvaluateLiveSync(res, now.Add(time.Duration(i)*500*time.Millisecond), false)
+		if reacquire {
+			t.Fatalf("step %d: did not expect reacquire for moderate shift", i)
+		}
+		if i < 3 && corrected {
+			t.Fatalf("step %d: corrected too early to %d", i, nextDst)
+		}
+	}
+	if !corrected || nextDst != 137 {
+		t.Fatalf("expected smooth -12 ms correction to 137 ms, got dst=%d corrected=%t", nextDst, corrected)
+	}
+}
+
+func TestLiveTrackingTriggersReacquireOnWeakTvLargeShiftAndFailedAcquire(t *testing.T) {
+	now := time.Now()
+
+	// 1. Distant WEAK_TV (e.g. TV at 53 ms while Station stuck at 157 ms) triggers clean REACQUIRE
+	ctrl := NewSyncController(149, true, false)
+	ctrl.EnterAcquire("stream_start")
+	ctrl.HandleAcquireTimeout(now)
+	ctrl.MarkJoined()
+	weak := AcousticResult{
+		Valid: false, Status: "WEAK_TV", InOverlap: false,
+		TvLagMs: 53.5, SpkLagMs: 157.0, SpkConf: 0.9, AcousticErr: -103.5, RefRms: 0.08,
+	}
+	var triggered bool
+	var reason string
+	for i := 0; i < 3; i++ {
+		_, _, triggered, reason = ctrl.EvaluateLiveSync(weak, now.Add(time.Duration(5+i)*time.Second), false)
+	}
+	if !triggered || reason != "weak_tv_reacquire" {
+		t.Fatalf("expected weak_tv_reacquire after 3 weak observations post-timeout, got triggered=%t reason=%s", triggered, reason)
+	}
+	// Cooldown suppresses immediate repeat
+	for i := 0; i < 5; i++ {
+		_, _, trig2, _ := ctrl.EvaluateLiveSync(weak, now.Add(time.Duration(10+i)*time.Second), false)
+		if trig2 {
+			t.Fatal("reacquire cooldown violated")
+		}
+	}
+
+	// 2. Large (>35 ms) TV_DETECTED spike verifies via REACQUIRE instead of walking Dst blindly
+	ctrl2 := NewSyncController(63, true, false)
+	spike := AcousticResult{
+		Valid: true, Status: "TV_DETECTED", TvLagMs: 381.0, SpkLagMs: 63.6,
+		SpkConf: 0.9, TvConf: 0.8, AcousticErr: 317.4,
+	}
+	var dst2 int
+	for i := 0; i < 3; i++ {
+		dst2, _, triggered, reason = ctrl2.EvaluateLiveSync(spike, now.Add(time.Duration(i)*time.Second), false)
+	}
+	if !triggered || reason != "large_shift_reacquire" || dst2 != 63 {
+		t.Fatalf("expected large_shift_reacquire without changing dst=63, got triggered=%t reason=%s dst=%d", triggered, reason, dst2)
+	}
+
+	// 3. Failed startup ACQUIRE retries once after 10s of active audio even in HOLD_OVERLAP
+	ctrl3 := NewSyncController(149, true, false)
+	ctrl3.EnterAcquire("stream_start")
+	ctrl3.HandleAcquireTimeout(now)
+	ctrl3.MarkJoined()
+	hold := AcousticResult{Valid: false, Status: "HOLD_OVERLAP", InOverlap: true, SpkLagMs: 155, SpkConf: 0.9, RefRms: 0.05}
+	_, _, trigEarly, _ := ctrl3.EvaluateLiveSync(hold, now.Add(5*time.Second), false)
+	_, _, trigRetry, retryReason := ctrl3.EvaluateLiveSync(hold, now.Add(11*time.Second), false)
+	if trigEarly || !trigRetry || retryReason != "acquire_retry" {
+		t.Fatalf("expected acquire_retry at 11s only, got early=%t retry=%t reason=%s", trigEarly, trigRetry, retryReason)
+	}
+}
+
+func TestFeedUdpReferenceReanchorsOnLargeGapOnly(t *testing.T) {
+	ae := NewAcousticEstimator()
+	ae.micWritePos = 4000
+	chunk := make([]byte, 240*4) // 5 ms @ 48 kHz -> 80 samples @ 16 kHz
+
+	// Initial packet anchors refWritePos to micWritePos
+	if !ae.FeedUdpReferenceChunk48k(chunk, false) {
+		t.Fatal("expected initial feed to anchor timeline")
+	}
+	// Advance DMA clock by 250 ms (>3200 samples gap) -> must re-anchor and report true
+	ae.micWritePos += 4000
+	if !ae.FeedUdpReferenceChunk48k(chunk, false) {
+		t.Fatal("expected >200 ms gap to re-anchor and reset accumulator")
+	}
+	// Normal 5 ms increment does not re-anchor
+	ae.micWritePos += 80
+	if ae.FeedUdpReferenceChunk48k(chunk, false) {
+		t.Fatal("normal steady packet should not re-anchor")
+	}
+}
