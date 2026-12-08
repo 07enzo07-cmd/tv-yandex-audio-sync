@@ -23,7 +23,6 @@ from vox_sender import (
     VoxAudioSender,
     calc_rms,
     calc_station_volume_pct,
-    load_config,
 )
 
 
@@ -214,23 +213,6 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         self.assertTrue(self.sender.pending_session_reset)
         pkt_sp = self.sender.build_syn3_packet(3, 720, 1010, dummy_pcm)
         self.assertEqual(pkt_sp[18] & FLAG_LOW_LATENCY, 0)
-
-    def test_load_config_ip_tos_default_vi_and_overrides(self):
-        self.assertEqual(load_config("/nonexistent")["ip_tos"], 0x00)
-        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
-            tf.write("dscp_ef = true\n")
-            path = tf.name
-        try:
-            self.assertEqual(load_config(path)["ip_tos"], 0xB8)
-        finally:
-            os.unlink(path)
-        with tempfile.NamedTemporaryFile("w", delete=False) as tf2:
-            tf2.write("ip_tos = 0x00\n")
-            path2 = tf2.name
-        try:
-            self.assertEqual(load_config(path2)["ip_tos"], 0x00)
-        finally:
-            os.unlink(path2)
 
 
 if __name__ == "__main__":

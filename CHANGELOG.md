@@ -4,10 +4,12 @@
 
 ## 8 декабря 2026
 
-- **Восстановление стабильной логики `4cc3ce4` и сохранение сетевого исправления `ip_tos=0x00` (`station-daemon`, `webos-sender`).**
-  - **Причина промежуточных срывов на YouTube:** в первых двух итерациях 8 декабря повышение `burstGapThreshold` до `130 ms` и сокращение `burstRecoveryDuration` до `500 ms` при паузах со стороны VOX (100–233 ms) приводило к раздуванию очереди `q_ms` до `143.6 ms` (`spk=206.9 ms` при `tv=47.5 ms`) и обратному разгону `drift=+20000ppm`; а `defaultMinQMs=20 ms` / авто-`REACQUIRE` при скачках `SpkLagMs` провоцировали лишние срывы и переключения. При тестировании DSCP `0xA0` (`AC_VI`) также выросли потери (`loss=518`, `reord=501` на 14k пакетов).
-  - **Итоговое состояние:** в `station-daemon` возвращена проверенная база `4cc3ce4` (`burstGapThreshold=60 ms`, `burstRecoveryDuration=2 s`, `defaultMinQMs=15 ms`, `steadyWait=20 ms`, `probeWindows={420,500,480}`, исходные `UpdateMeasuredAlsaBase` и `AnalyzeTrackSync` без ложных `REACQUIRE` в активном потоке), поверх которой оставлены только точечные безопасные исправления: (1) `ip_tos=0x00` в `vox_sender.py` (снижает потери/переупорядочивание с `1.5–3.6%` до `~0.02%`), (2) `FeedUdpReferenceChunk48k` без сдвига `refOffsetEma` на пачках и со сбросом аккумулятора при переякорении, и (3) однократный `acquire_retry` только при нуле замеров на старте (`MarkAcquireNoSamples`).
-  Проверка: 28 тестов Go (`go test -count=1 ./...` и `go vet ./...`), сборка ARMv7 (`station-rx` SHA-256 `0ee7722459780d05563f2737125a38685d03c513fa3a6cada27e0693fdcee5a7`), 11 тестов Python (`test_vox_sender.py`) и `sh -n 81-vox-audio-wifi` пройдены; `station-rx` развёрнут на Станцию (`PID 27068`), `vox_sender.py` работает на VOX (`PID 10177`), проверено через `doctor.sh`. Живая оценка на слух при длительном просмотре YouTube остаётся за пользователем.
+- **Полный откат устройств и исходников к проверенной сборке `4cc3ce4` (`station-daemon`, `webos-sender`).**
+  - **Что показали живые прогоны 8 декабря:**
+    1. Отключение `IP_TOS=0xB8` (`0x00` / `0xA0`) во время просмотра YouTube на VOX привело к задержкам UDP-пакетов в общей очереди Wi-Fi за загрузками видео Cobalt до `421–1012 ms` (`[burst-recovery] receive_gap_ms=1012.3`), тогда как с `0xB8` в `4cc3ce4` при активном потоке `max_rx_gap_ms=25.6 ms` (`drop=0, xrun=0, starv=0`).
+    2. Автопереключение в прямой режим `hw=true` (`hw:0,0`, буфер 25 мс) при замере `ltv < 45 ms` (`41.6 ms`) на YouTube в сочетании с сетевым джиттером вызывало `85` ALSA XRUN за 5 минут; а изменения `burstGapThreshold`/`burstRecoveryDuration` и авто-`REACQUIRE` усугубляли раскачку очереди.
+  - **Итоговое действие:** на Станцию (`PID 27555`, `station-rx` SHA-256 `25e0886064736cdb5ab9cef637055a79301b2b3d7059a2c32710fdbf32906461`, `delay_ms=56`) и VOX (`PID 18545`, `vox_sender.py` SHA-256 `245b3bad5e3864219a826f9780c8cb3319dd16a57ce5c5e9ba47f91771999b9f`) возвращены точные бинарники от `4cc3ce4` из бэкапа, исходники `station-daemon/` и `webos-sender/` также восстановлены к `4cc3ce4`.
+  - **Проверка:** 25 тестов Go, `go vet`, сборка ARMv7 и 10 тестов Python пройдены; через `doctor.sh` на живом YouTube подтверждены `hw=false`, `dst=56 ms`, `q_ms=25.1 ms`, `drift=661ppm`, `max_rx_gap_ms=25.6 ms`, `drop=0`, `xrun=0`, `starv=0`. Живая оценка длительного просмотра остаётся за пользователем.
 
 ## 2 декабря 2026
 

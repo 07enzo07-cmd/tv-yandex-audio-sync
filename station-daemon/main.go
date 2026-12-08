@@ -781,9 +781,6 @@ func main() {
 				}
 				if !joined && acquireEpoch == atomic.LoadUint64(&playbackEpoch) && atomic.LoadInt64(&atomicIsMuted) == 0 {
 					newDst, _, cmdSeq := ctrl.HandleAcquireTimeout(time.Now())
-					if sampleCount == 0 {
-						ctrl.MarkAcquireNoSamples()
-					}
 					if !ctrl.IsLowLatencyHwMode() {
 						saveCalibratedDelay(newDst)
 					}
@@ -871,12 +868,12 @@ func main() {
 					curQMs := float64(atomic.LoadInt64(&queuedBytes)+int64(player.PipeQueuedBytes())) / 192.0
 					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, curQMs)
 				}
-				newDst, corrected, needReacquire, reacquireReason := ctrl.EvaluateLiveSync(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
+				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
 				if corrected {
 					acoustic.ResetAccumulator()
 					fmt.Fprintf(os.Stderr, "[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
 				}
-				if res.Valid || res.SpkConf >= 0.55 || res.Status == "WEAK_TV" {
+				if res.Valid || res.SpkConf >= 0.55 {
 					fmt.Fprintf(os.Stderr, "[track] epoch=%d hw=%t spk=%.1f tv=%.1f err=%.1f psr=%.1f contrast=%.2f status=%s dst=%d\n",
 						atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.TvLagMs, res.AcousticErr, res.TvPsr, res.Contrast, res.Status, newDst)
 				}
@@ -884,12 +881,6 @@ func main() {
 					saveCalibratedDelay(newDst)
 				}
 				sendTelemetry(0)
-				if needReacquire {
-					fmt.Fprintf(os.Stderr, "[live-sync] requesting clean reacquire (%s)\n", reacquireReason)
-					atomic.StoreInt32(&acquireActive, 1)
-					atomic.AddUint64(&playbackEpoch, 1)
-					triggerAcquire(reacquireReason)
-				}
 			}
 		}
 	}()
@@ -1019,9 +1010,7 @@ func main() {
 					atomic.AddUint64(&plcFrames, 1)
 				}
 				// Feed monotonic reference ring (PLC frames marked so correlator ignores them)
-				if acoustic.FeedUdpReferenceChunk48k(rp.PCM, rp.IsPLC) {
-					acoustic.ResetAccumulator()
-				}
+				acoustic.FeedUdpReferenceChunk48k(rp.PCM, rp.IsPLC)
 
 				// Only enqueue for playback when not in silent ACQUIRE
 				if atomic.LoadInt32(&acquireActive) == 0 {

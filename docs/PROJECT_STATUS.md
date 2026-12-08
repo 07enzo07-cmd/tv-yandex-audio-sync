@@ -4,7 +4,7 @@
 
 ## Последние изменения
 
-**8 декабря 2026:** на Станции установлена сборка `station-rx` (SHA-256 `0ee7722459780d05563f2737125a38685d03c513fa3a6cada27e0693fdcee5a7`) и на VOX работает `vox_sender.py` (SHA-256 `9feebdc63598f0cb287cd4dd77500d21da256ecb53fe1006471abd2e171356be`). Восстановлены тайминги и буферная политика `4cc3ce4` (`burstGapThreshold=60 ms`, `burstRecoveryDuration=2 s`, `defaultMinQMs=15 ms`) при сохранении `ip_tos=0x00` на VOX, защиты `refOffsetEma` в `FeedUdpReferenceChunk48k` от burst-пачек и однократного `acquire_retry` при пустом старте. Прежние оригинальные сборки (`4cc3ce4`) сохранены на Mac в `/Users/leo/Backups/tv-yandex-audio-sync/2026-12-08-pre-selfheal/`.
+**8 декабря 2026:** выполнен полный байтовый откат Станции (`station-rx` SHA-256 `25e0886064736cdb5ab9cef637055a79301b2b3d7059a2c32710fdbf32906461`, `delay_ms=56`) и VOX (`vox_sender.py` SHA-256 `245b3bad5e3864219a826f9780c8cb3319dd16a57ce5c5e9ba47f91771999b9f`) к оригинальной сборке `4cc3ce4` из бэкапа `/Users/leo/Backups/tv-yandex-audio-sync/2026-12-08-pre-selfheal/`. Исходники в репозитории также возвращены к `4cc3ce4` (снятие `IP_TOS=0xB8` ухудшало доставку во время загрузок видео на YouTube).
 
 **2 декабря 2026:** на Станции установлена сборка `station-rx`, которая не обнуляет общий системный микшер ALSA `Master` при `Instant Mute` или громкости ТВ `0%` (глушит и закрывает только собственный `aplay`, сохраняя громкость Алисы/`quasar-bridge`). Предыдущая установленная сборка сохранена на Станции как `/data/audiosync/station-rx.pre-mute-fix-20261202`.
 
