@@ -97,7 +97,7 @@ def load_config(path=DEFAULT_CONF_PATH):
         "vol_gamma": 1.0,
         "tv_delay_enabled": False,
         "tv_delay_max_ms": 50,
-        "dscp_ef": False,
+        "ip_tos": 0x00,  # Standard Best Effort: avoids WMM AC_VO/AC_VI packet loss and reordering on VOX->Station
     }
     if not path or not os.path.exists(path):
         return cfg
@@ -112,10 +112,14 @@ def load_config(path=DEFAULT_CONF_PATH):
                     cfg[k] = float(v)
                 elif k in ("vol_cap", "tv_delay_max_ms"):
                     cfg[k] = int(v)
+                elif k == "ip_tos":
+                    cfg[k] = int(v, 0)
                 elif k == "vol_gamma":
                     cfg[k] = float(v)
-                elif k in ("tv_delay_enabled", "dscp_ef"):
+                elif k == "tv_delay_enabled":
                     cfg[k] = v.lower() in ("1", "true", "yes")
+                elif k == "dscp_ef":
+                    cfg["ip_tos"] = 0xB8 if v.lower() in ("1", "true", "yes") else 0x00
     except Exception:
         pass
     return cfg
@@ -681,9 +685,10 @@ class VoxAudioSender:
     def run(self, max_duration_sec=None):
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        if self.cfg.get("dscp_ef", False):
+        ip_tos = int(self.cfg.get("ip_tos", 0x00))
+        if ip_tos > 0:
             try:
-                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (optional)
+                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, ip_tos)
             except Exception:
                 pass
         self.sock.setblocking(False)

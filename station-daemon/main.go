@@ -452,9 +452,9 @@ type queuedFrame struct {
 // Retry a failed clean lock when programme audio becomes measurable. Room
 // estimates made while both speakers play do not count as a clean lock.
 const (
-	burstRecoveryDuration = 700 * time.Millisecond
-	// Shorter bursts can drain the queue when TV speakers have low latency.
-	burstGapThreshold = 80 * time.Millisecond
+	burstRecoveryDuration = 500 * time.Millisecond
+	// Trigger burst queue trimming only on genuine >130 ms stalls so ordinary Wi-Fi jitter does not cause drops/starvation.
+	burstGapThreshold = 130 * time.Millisecond
 )
 
 func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
@@ -781,6 +781,9 @@ func main() {
 				}
 				if !joined && acquireEpoch == atomic.LoadUint64(&playbackEpoch) && atomic.LoadInt64(&atomicIsMuted) == 0 {
 					newDst, _, cmdSeq := ctrl.HandleAcquireTimeout(time.Now())
+					if sampleCount == 0 {
+						ctrl.MarkAcquireNoSamples()
+					}
 					if !ctrl.IsLowLatencyHwMode() {
 						saveCalibratedDelay(newDst)
 					}
@@ -830,6 +833,8 @@ func main() {
 				burst := burstRecoveryUntil.Load()
 				if time.Now().UnixNano() < burst {
 					if burst != lastHandledBurst {
+						acoustic.ResetAccumulator()
+						ctrl.ResetLiveTracking()
 						lastHandledBurst = burst
 					}
 					continue
@@ -852,6 +857,7 @@ func main() {
 				}
 				now := time.Now()
 				if syn3Stream.Load() && now.UnixNano()-atomic.LoadInt64(&lastPacketNano) >= int64(burstGapThreshold) {
+					ctrl.ResetLiveTracking()
 					continue
 				}
 				if ctrl.IsLowLatencyHwMode() {
@@ -1139,7 +1145,7 @@ func main() {
 		fadeInMsLeft := 40.0 // 40 ms linear fade-in on JOIN
 		steadyWait := 25 * time.Millisecond
 		if syn3Stream.Load() {
-			steadyWait = 20 * time.Millisecond
+			steadyWait = 10 * time.Millisecond
 		}
 		if actualHw {
 			steadyWait = hwPeriodMs * time.Millisecond

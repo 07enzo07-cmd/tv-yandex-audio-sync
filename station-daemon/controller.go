@@ -18,10 +18,10 @@ const (
 	ltvCacheTTL     = 10 * time.Minute
 
 	// Standard dmix (1920/480 = 40ms buf, 10ms period) + aplay (1440/480 = 30ms buf) + 4KB pipe:
-	// H_min ≈ 25..40 ms (auto-calibrated live from SpkLag - q_ms), Q_min = 15 ms -> L_st_min = 40 ms
+	// Keep at least 20 ms queue headroom so normal Wi-Fi jitter does not starve dmix into xruns.
 	defaultAlsaBaseMs   = 25.0
-	defaultMinQMs       = 15.0
-	defaultMinStationMs = 40
+	defaultMinQMs       = 20.0
+	defaultMinStationMs = 45
 
 	// Direct ALSA playback retains a 5 ms period and leaves room for capture/network jitter.
 	hwPeriodMs          = 5
@@ -32,7 +32,7 @@ const (
 	hwMinStationMs      = int(hwAlsaBaseMs + hwMinQMs)
 	hwAutoTriggerLtvMs    = 45.0
 	hwReacquireCooldown   = 2 * time.Minute
-	liveReacquireCooldown = 45 * time.Second
+	liveReacquireCooldown = 90 * time.Second
 
 	maxStationMs = 950
 )
@@ -104,11 +104,13 @@ type SyncController struct {
 
 	trackPendingCount   int
 	trackPendingTVMs    float64
+	trackPendingSpkMs   float64
 	trackPendingErrMs   float64
 	trackPendingErrSum  float64
 	trackMissCount      int
 	weakPendingCount    int
 	weakPendingTVMs     float64
+	weakPendingSpkMs    float64
 	needsCleanReacquire bool
 	activeTrackStartAt  time.Time
 	lastLiveReacquireAt time.Time
@@ -226,12 +228,24 @@ func (c *SyncController) TargetQueueMs() float64 {
 // UpdateMeasuredAlsaBase continuously auto-calibrates H_measured = SpkLagMs - curQMs
 // so TargetQueueMs() always achieves exact lst == dstMs with sub-millisecond accuracy.
 func (c *SyncController) UpdateMeasuredAlsaBase(spkLagMs, curQMs float64) {
-	h := spkLagMs - curQMs
-	if h < 4.0 || h > 95.0 {
+	if curQMs < 8.0 {
 		return
 	}
+	h := spkLagMs - curQMs
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.lowLatencyHwMode {
+		// Reject transient queue/burst spikes in dmix mode so TargetQueueMs never collapses to 15 ms.
+		if h < 12.0 || h > 38.0 {
+			return
+		}
+		c.alsaBaseMs = math.Max(20.0, math.Min(36.0, 0.15*h+0.85*c.alsaBaseMs))
+		c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
+		return
+	}
+	if h < 4.0 || h > 65.0 {
+		return
+	}
 	c.alsaBaseMs = 0.20*h + 0.80*c.alsaBaseMs
 	c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
 }
@@ -297,10 +311,12 @@ func (c *SyncController) EnterAcquire(reason string) {
 	defer c.mu.Unlock()
 	c.state = StateAcquire
 	c.trackPendingCount = 0
+	c.trackPendingSpkMs = 0
 	c.trackPendingErrSum = 0
 	c.trackMissCount = 0
 	c.weakPendingCount = 0
-	c.needsCleanReacquire = true
+	c.weakPendingSpkMs = 0
+	c.needsCleanReacquire = false
 	c.hardwareDelayCount = 0
 	if reason == "session_reset" || reason == "low_lat_switch" {
 		c.hasLtv = false
@@ -369,6 +385,14 @@ func (c *SyncController) HandleAcquireTimeout(now time.Time) (newDstMs int, newR
 	}
 	c.state = StateJoin
 	return c.dstMs, c.reqDtvMs, c.tvCmdSeq
+}
+
+// MarkAcquireNoSamples flags that ACQUIRE finished with zero probe observations (e.g. brief mute/gap),
+// allowing one clean retry once programme audio is active.
+func (c *SyncController) MarkAcquireNoSamples() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.needsCleanReacquire = true
 }
 
 func (c *SyncController) MarkJoined() {
@@ -519,9 +543,11 @@ func (c *SyncController) ResetLiveTracking() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.trackPendingCount = 0
+	c.trackPendingSpkMs = 0
 	c.trackPendingErrSum = 0
 	c.trackMissCount = 0
 	c.weakPendingCount = 0
+	c.weakPendingSpkMs = 0
 }
 
 func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time, hdmi bool) (int, bool) {
@@ -531,7 +557,7 @@ func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time
 
 // EvaluateLiveSync evaluates periodic TRACK observations for live correction or clean REACQUIRE.
 // Unlike HDMI (which holds its clean startup lock during gameplay), regular apps recover automatically
-// from failed startup acquires, source switches inside an app, or large buffer/pipeline shifts.
+// from failed startup acquires, source switches inside an app, or sustained TV pipeline shifts.
 func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdmi bool) (int, bool, bool, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -541,9 +567,11 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 	}
 	if hdmi || !c.closedLoop {
 		c.trackPendingCount = 0
+		c.trackPendingSpkMs = 0
 		c.trackPendingErrSum = 0
 		c.trackMissCount = 0
 		c.weakPendingCount = 0
+		c.weakPendingSpkMs = 0
 		c.state = StateHold
 		c.reason = "live_hold"
 		return c.dstMs, false, false, ""
@@ -555,22 +583,22 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 		c.trackMissCount++
 		if c.trackMissCount >= 3 {
 			c.trackPendingCount = 0
+			c.trackPendingSpkMs = 0
 			c.trackPendingErrSum = 0
 		}
 
 		err := res.AcousticErr - targetErrMs
-		if res.Status == "WEAK_TV" && math.Abs(err) > 25.0 {
-			if c.weakPendingCount == 0 || math.Abs(c.weakPendingTVMs-res.TvLagMs) > 12.0 {
+		if res.Status == "WEAK_TV" && res.SpkConf >= 0.55 && math.Abs(err) > 35.0 {
+			if c.weakPendingCount == 0 ||
+				math.Abs(c.weakPendingTVMs-res.TvLagMs) > 10.0 ||
+				math.Abs(c.weakPendingSpkMs-res.SpkLagMs) > 12.0 {
 				c.weakPendingCount = 0
 			}
 			c.weakPendingTVMs = res.TvLagMs
+			c.weakPendingSpkMs = res.SpkLagMs
 			c.weakPendingCount++
-			needWeak := 4
-			if c.needsCleanReacquire {
-				needWeak = 3
-			}
-			if c.weakPendingCount >= needWeak && cooldownOk &&
-				(c.activeTrackStartAt.IsZero() || now.Sub(c.activeTrackStartAt) >= 4*time.Second) {
+			if c.weakPendingCount >= 5 && cooldownOk &&
+				(c.activeTrackStartAt.IsZero() || now.Sub(c.activeTrackStartAt) >= 6*time.Second) {
 				c.weakPendingCount = 0
 				c.trackPendingCount = 0
 				c.trackPendingErrSum = 0
@@ -582,10 +610,12 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 		} else {
 			if c.trackMissCount >= 3 {
 				c.weakPendingCount = 0
+				c.weakPendingSpkMs = 0
 			}
-			// If startup ACQUIRE ended without any clean measurement, retry once after 10s of active audio.
+			// Only retry when startup ACQUIRE ended with zero observations.
 			if c.needsCleanReacquire && res.RefRms >= 0.008 && cooldownOk &&
 				!c.activeTrackStartAt.IsZero() && now.Sub(c.activeTrackStartAt) >= 10*time.Second {
+				c.needsCleanReacquire = false
 				c.weakPendingCount = 0
 				c.trackPendingCount = 0
 				c.trackPendingErrSum = 0
@@ -602,10 +632,12 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 	}
 
 	c.weakPendingCount = 0
+	c.weakPendingSpkMs = 0
 	c.trackMissCount = 0
 	err := res.AcousticErr - targetErrMs
 	if math.Abs(err) <= 15.0 {
 		c.trackPendingCount = 0
+		c.trackPendingSpkMs = 0
 		c.trackPendingErrSum = 0
 		c.needsCleanReacquire = false
 		c.state = StateHold
@@ -613,27 +645,36 @@ func (c *SyncController) EvaluateLiveSync(res AcousticResult, now time.Time, hdm
 		return c.dstMs, false, false, ""
 	}
 
-	// Cluster confirmations by TvLagMs (not err = TvLagMs - SpkLagMs) so playback queue jitter
-	// does not reset an otherwise consistent TV observation.
-	if c.trackPendingCount > 0 && math.Abs(c.trackPendingTVMs-res.TvLagMs) > 10.0 {
+	// Require BOTH TvLagMs (±10 ms) and SpkLagMs (±12 ms) to remain steady across confirmations
+	// so transient playback queue/burst spikes never trigger false adjustments or reacquires.
+	if c.trackPendingCount > 0 &&
+		(math.Abs(c.trackPendingTVMs-res.TvLagMs) > 10.0 ||
+			(res.SpkConf >= 0.55 && math.Abs(c.trackPendingSpkMs-res.SpkLagMs) > 12.0)) {
 		c.trackPendingCount = 0
 		c.trackPendingErrSum = 0
 	}
 	c.trackPendingTVMs = res.TvLagMs
+	c.trackPendingSpkMs = res.SpkLagMs
 	c.trackPendingErrMs = err
 	c.trackPendingErrSum += err
 	c.trackPendingCount++
-	if c.trackPendingCount < 3 {
+
+	avgErr := c.trackPendingErrSum / float64(c.trackPendingCount)
+	needCount := 3
+	if math.Abs(avgErr) > 35.0 {
+		needCount = 5
+	}
+	if c.trackPendingCount < needCount {
 		c.reason = "live_confirming"
 		return c.dstMs, false, false, ""
 	}
 
-	avgErr := c.trackPendingErrSum / float64(c.trackPendingCount)
 	c.trackPendingCount = 0
+	c.trackPendingSpkMs = 0
 	c.trackPendingErrSum = 0
 
 	// Guard against large (>35 ms) mixed-audio spikes: verify with a brief clean REACQUIRE
-	// instead of blindly walking Dst away on periodic beats or reflections.
+	// only after 5 steady confirmations with stable SpkLagMs.
 	if math.Abs(avgErr) > 35.0 {
 		if cooldownOk {
 			c.lastLiveReacquireAt = now
