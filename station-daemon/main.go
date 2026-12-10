@@ -62,6 +62,15 @@ func isTvActuatorEnabled() bool {
 	return str == "1" || strings.EqualFold(str, "true")
 }
 
+func isExclusiveHwAllowed() bool {
+	data, err := os.ReadFile("/data/audiosync/allow_hw_exclusive")
+	if err != nil {
+		return false // Default OFF: keep ALSA dmix shared so Alice/Gemini can speak during HDMI playback
+	}
+	str := strings.TrimSpace(string(data))
+	return str == "1" || strings.EqualFold(str, "true")
+}
+
 func getConfiguredPeerIP() string {
 	data, err := os.ReadFile("/data/audiosync/peer_ip")
 	if err != nil {
@@ -1097,7 +1106,8 @@ func main() {
 			continue
 		}
 
-		wantHw := ctrl.IsLowLatencyHwMode()
+		controllerHw := ctrl.IsLowLatencyHwMode()
+		wantHw := controllerHw && isExclusiveHwAllowed()
 		actualHw, err := player.StartWithFallback(wantHw)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[station-rx] aplay start failed: %v\n", err)
@@ -1108,7 +1118,7 @@ func main() {
 			player.Stop()
 			continue
 		}
-		if actualHw != wantHw {
+		if actualHw != controllerHw {
 			ctrl.SetLowLatencyHwMode(actualHw)
 		}
 		// Trim any frames that arrived during the 40 ms hw:0,0 startup check so we JOIN right at targetQ
