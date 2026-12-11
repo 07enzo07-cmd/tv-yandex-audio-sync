@@ -570,6 +570,8 @@ func main() {
 	acoustic := NewAcousticEstimator()
 	acoustic.StartPassiveDmaReader()
 
+	disableWifiPowerSave("wlan0")
+
 	fmt.Fprintf(os.Stderr, "[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
 		addr.String(), closedLoop, tvActEnabled, initialDelay, defaultAlsaBaseMs, defaultMinQMs, hwAlsaBaseMs, hwMinQMs)
 
@@ -943,12 +945,19 @@ func main() {
 				continue
 			}
 
+			nowNano := time.Now().UnixNano()
+			prevLast := atomic.LoadInt64(&lastPacketNano)
+			idleNow := prevLast == 0 || (nowNano-prevLast) > int64(1500*time.Millisecond)
+			if !idleNow && reorder.IsDuplicate(pkt) {
+				reorder.Push(pkt)
+				continue
+			}
+
 			syn3Stream.Store(pkt.ProtoVer == 3)
 			tvAddrMu.Lock()
 			lastTvAddr = srcAddr
 			tvAddrMu.Unlock()
 
-			nowNano := time.Now().UnixNano()
 			prevNano := atomic.SwapInt64(&lastPacketNano, nowNano)
 			gap := nowNano - prevNano
 			wasIdle := prevNano == 0 || gap > int64(1500*time.Millisecond)
@@ -1046,11 +1055,11 @@ func main() {
 			if snap.TotalChecks > 0 {
 				validRate = float64(snap.ValidCount) / float64(snap.TotalChecks)
 			}
-			fmt.Fprintf(os.Stderr, "[tel] state=%s cl=%t hw=%t ltv=%.1f lst=%.1f err=%+.1f conf=%.2f age_ms=%d vrate=%.2f dst=%d dtv=%d q_ms=%.1f drift=%.0fppm max_rx_gap_ms=%.1f | rx=%d drop=%d xrun=%d starv=%d plc=%d loss=%d reord=%d rel=%d hw_fill=%d reason=%s\n",
+			fmt.Fprintf(os.Stderr, "[tel] state=%s cl=%t hw=%t ltv=%.1f lst=%.1f err=%+.1f conf=%.2f age_ms=%d vrate=%.2f dst=%d dtv=%d q_ms=%.1f drift=%.0fppm max_rx_gap_ms=%.1f | rx=%d drop=%d xrun=%d starv=%d plc=%d loss=%d reord=%d dup=%d rel=%d hw_fill=%d reason=%s\n",
 				snap.State, snap.ClosedLoop, snap.HwMode, snap.LtvMs, snap.LstMs, snap.ErrMs, snap.Conf, snap.LastValidAgeMs,
 				validRate, snap.DstMs, snap.DtvMs, snap.QMs, snap.DriftPpm, float64(maxPacketGapNs.Swap(0))/float64(time.Millisecond),
 				rx, atomic.LoadUint64(&droppedPkts), player.AlsaXruns(), atomic.LoadUint64(&appStarvation),
-				atomic.LoadUint64(&plcFrames), reorder.LossCount, reorder.ReorderCnt, atomic.LoadUint64(&silenceRelease),
+				atomic.LoadUint64(&plcFrames), reorder.LossCount, reorder.ReorderCnt, reorder.DupCount, atomic.LoadUint64(&silenceRelease),
 				atomic.LoadUint64(&hwConcealment), snap.Reason)
 		}
 	}()

@@ -237,6 +237,24 @@ func (rb *ReorderBuffer) Reset() {
 	}
 }
 
+// IsDuplicate reports whether pkt is a duplicate of an already-processed or
+// already-buffered packet (used by Dual-TID redundancy to drop late copies
+// without disturbing gap/burst telemetry or triggering false resets).
+func (rb *ReorderBuffer) IsDuplicate(pkt AudioPacket) bool {
+	if !rb.hasInit || pkt.SessionReset {
+		return false
+	}
+	diff := int32(pkt.Seq - rb.expected)
+	if diff < 0 && diff >= -200 {
+		return true
+	}
+	if diff > 0 {
+		_, exists := rb.slots[pkt.Seq]
+		return exists
+	}
+	return false
+}
+
 // Push inserts a packet and returns zero or more ordered packets ready for playback/DSP.
 func (rb *ReorderBuffer) Push(pkt AudioPacket) (ready []AudioPacket, majorReset bool) {
 	if !rb.hasInit || pkt.SessionReset {
@@ -248,8 +266,8 @@ func (rb *ReorderBuffer) Push(pkt AudioPacket) (ready []AudioPacket, majorReset 
 
 	diff := int32(pkt.Seq - rb.expected)
 	if diff < 0 {
-		// Duplicate or late packet behind expected
-		if diff < -50 {
+		// Duplicate or late packet behind expected (up to 1000 ms late for Dual-TID BA flushes)
+		if diff < -200 {
 			// Wrap/restart
 			rb.Reset()
 			rb.hasInit = true

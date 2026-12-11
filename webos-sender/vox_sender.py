@@ -65,6 +65,9 @@ DEFAULT_SILENCE_TIMEOUT = 10.0
 DEFAULT_CONF_PATH = "/var/lib/webosbrew/vox_sync.conf"
 ORIG_TV_DELAY_FILE = "/tmp/vox_orig_tv_delay"
 
+PRIMARY_IP_TOS = 0xB8    # DSCP EF -> WMM AC_VO (TID 6)
+SECONDARY_IP_TOS = 0x80  # DSCP CS4 -> WMM AC_VI (TID 4, independent 802.11 Block Ack window)
+
 try:
     import audioop
 
@@ -97,6 +100,7 @@ def load_config(path=DEFAULT_CONF_PATH):
         "vol_gamma": 1.0,
         "tv_delay_enabled": False,
         "tv_delay_max_ms": 50,
+        "dual_tid": True,
     }
     if not path or not os.path.exists(path):
         return cfg
@@ -113,7 +117,7 @@ def load_config(path=DEFAULT_CONF_PATH):
                     cfg[k] = int(v)
                 elif k == "vol_gamma":
                     cfg[k] = float(v)
-                elif k == "tv_delay_enabled":
+                elif k in ("tv_delay_enabled", "dual_tid"):
                     cfg[k] = v.lower() in ("1", "true", "yes")
     except Exception:
         pass
@@ -379,6 +383,32 @@ class VoxAudioSender:
             frame_ms_x2 & 0xFF,
         )
         return header + pcm_chunk
+
+    def send_audio_packet(self, pkt, session_reset=False):
+        """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_VI (0x80).
+
+        Using two WMM TIDs (TID 6 + TID 4) gives independent 802.11 Block Ack reorder
+        windows on the Station's sprdwl_ng receiver, preventing a single dropped Wi-Fi
+        frame from stalling playback for the 170-185 ms BA reorder timeout.
+        """
+        if not self.sock:
+            return
+        dst = (self.station_ip, self.station_port)
+        try:
+            self.sock.sendto(pkt, dst)
+        except Exception:
+            pass
+        if self.cfg.get("dual_tid", True) and not session_reset:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)
+                self.sock.sendto(pkt, dst)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)
+                except Exception:
+                    pass
 
     def send_mute_burst(self, seq, sample_index, count=5):
         """Send 5x is_muted=1 control packets over ~25ms before pausing TX for instant Station mute."""
@@ -681,7 +711,7 @@ class VoxAudioSender:
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)  # DSCP EF (AC_VO)
         except Exception:
             pass
         self.sock.setblocking(False)
@@ -797,16 +827,14 @@ class VoxAudioSender:
                                 print(f"[+] Audio activity resumed (RMS={rms}). SYN3 streaming active.", flush=True)
 
                             cap_ts_ms = int(now * 1000) & 0xFFFFFFFF
+                            is_session_reset = need_session_reset
                             pkt = self.build_syn3_packet(
                                 seq, sample_index, cap_ts_ms, chunk,
-                                session_reset=need_session_reset,
+                                session_reset=is_session_reset,
                                 low_latency=low_lat,
                             )
                             need_session_reset = False
-                            try:
-                                self.sock.sendto(pkt, (self.station_ip, self.station_port))
-                            except Exception:
-                                pass
+                            self.send_audio_packet(pkt, session_reset=is_session_reset)
 
                             seq = (seq + 1) & 0xFFFFFFFF
                             sample_index = (sample_index + CHUNK_FRAMES_48K) & 0xFFFFFFFF

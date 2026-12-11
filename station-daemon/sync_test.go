@@ -617,3 +617,48 @@ func TestVolumeWorkerPreservesMasterOnMuteAndZero(t *testing.T) {
 		t.Fatal("timed out waiting for unmute volume re-apply")
 	}
 }
+
+func TestReorderBufferDualTidLateDuplicatesAndRestart(t *testing.T) {
+	rb := NewReorderBuffer(3)
+	pcm := make([]byte, 960)
+
+	// Push 100 consecutive packets (0..99)
+	for seq := uint32(0); seq < 100; seq++ {
+		pkt := AudioPacket{ProtoVer: 3, Seq: seq, FrameMs: 5, PCM: pcm}
+		if rb.IsDuplicate(pkt) {
+			t.Fatalf("seq=%d unexpectedly marked duplicate", seq)
+		}
+		ready, reset := rb.Push(pkt)
+		if reset || len(ready) != 1 || ready[0].Seq != seq {
+			t.Fatalf("seq=%d unexpected push result: len=%d reset=%t", seq, len(ready), reset)
+		}
+	}
+
+	// Simulate a 175 ms..350 ms stalled secondary TID flushing late duplicates (seq=30..99, diff=-70..-1)
+	for seq := uint32(30); seq < 100; seq++ {
+		dup := AudioPacket{ProtoVer: 3, Seq: seq, FrameMs: 5, PCM: pcm}
+		if !rb.IsDuplicate(dup) {
+			t.Fatalf("late duplicate seq=%d must be detected", seq)
+		}
+		ready, reset := rb.Push(dup)
+		if reset || len(ready) != 0 {
+			t.Fatalf("late duplicate seq=%d triggered reset=%t len=%d", seq, reset, len(ready))
+		}
+	}
+	if rb.DupCount != 70 || rb.LossCount != 0 {
+		t.Fatalf("expected DupCount=70 LossCount=0, got dup=%d loss=%d", rb.DupCount, rb.LossCount)
+	}
+
+	// Genuine restart (seq=0 after expected=300, diff=-300 < -200) must reset cleanly
+	for seq := uint32(100); seq < 300; seq++ {
+		rb.Push(AudioPacket{ProtoVer: 3, Seq: seq, FrameMs: 5, PCM: pcm})
+	}
+	restart := AudioPacket{ProtoVer: 3, Seq: 0, FrameMs: 5, PCM: pcm}
+	if rb.IsDuplicate(restart) {
+		t.Fatalf("genuine restart seq=0 must not be marked duplicate")
+	}
+	ready, reset := rb.Push(restart)
+	if !reset || len(ready) != 1 || ready[0].Seq != 0 {
+		t.Fatalf("expected restart reset=true len=1, got reset=%t len=%d", reset, len(ready))
+	}
+}

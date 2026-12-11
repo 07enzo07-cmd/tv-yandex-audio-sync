@@ -214,6 +214,33 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         pkt_sp = self.sender.build_syn3_packet(3, 720, 1010, dummy_pcm)
         self.assertEqual(pkt_sp[18] & FLAG_LOW_LATENCY, 0)
 
+    def test_dual_tid_redundancy_skips_session_reset(self):
+        events = []
+
+        class TrackingSock:
+            def __init__(self):
+                self.tos = 0xB8
+
+            def setsockopt(self, level, opt, val):
+                self.tos = val
+
+            def sendto(self, data, addr):
+                events.append((self.tos, data, addr))
+
+        sender = VoxAudioSender(station_ip="127.0.0.1", station_port=12345, conf_path="/nonexistent")
+        sender.sock = TrackingSock()
+        sender.send_audio_packet(b"reset_pkt", session_reset=True)
+        sender.send_audio_packet(b"normal_pkt", session_reset=False)
+        self.assertEqual(
+            events,
+            [
+                (0xB8, b"reset_pkt", ("127.0.0.1", 12345)),
+                (0xB8, b"normal_pkt", ("127.0.0.1", 12345)),
+                (0x80, b"normal_pkt", ("127.0.0.1", 12345)),
+            ],
+        )
+        self.assertEqual(sender.sock.tos, 0xB8)
+
 
 if __name__ == "__main__":
     unittest.main()

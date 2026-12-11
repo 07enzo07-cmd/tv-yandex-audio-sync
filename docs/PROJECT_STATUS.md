@@ -4,6 +4,8 @@
 
 ## Последние изменения
 
+**11 декабря 2026:** устранены провалы приёма `80–99 ms` и `166–186 ms` (щелчки/XRUN на Станции): `station-rx` при старте принудительно отключает Wi-Fi Power Save в прошивке Unisoc UWE5621 (`nl80211` `1 → 0` + `WEXT`), `vox_sender.py` дублирует рабочие пакеты по двум независимым WMM TID (`0xB8` AC_VO + `0x80` AC_VI, `dual_tid=True`), а `ReorderBuffer` отсеивает дубликаты до обновления таймеров/разрывов (окно `-200` пакетов). Установлены `station-rx` (SHA-256 `b0300b6b22e85b9b6a08d1f016f105c98874b44a6a1f0ec21a5e14c469d5371d`) и `vox_sender.py` (SHA-256 `3ebad88cc755a35ed42090e9e8535e1f4b42716df03642df914e6a453c4614a9`); бэкап до правок сохранён на Mac в `/Users/leo/Backups/tv-yandex-audio-sync/2026-12-11-pre-175ms-fix/`.
+
 **10 декабря 2026:** на Станции установлена сборка `station-rx`, которая по умолчанию использует общий микшер ALSA `default` (`dmix`) и для HDMI, чтобы Алиса и `quasar-bridge` могли отвечать голосом во время работы HDMI (как на YouTube/Spotify). Прямой монопольный `hw:0,0` включается только при наличии флага `/data/audiosync/allow_hw_exclusive` (`1`/`true`).
 
 **8 декабря 2026:** выполнен полный байтовый откат Станции (`station-rx` SHA-256 `25e0886064736cdb5ab9cef637055a79301b2b3d7059a2c32710fdbf32906461`, `delay_ms=56`) и VOX (`vox_sender.py` SHA-256 `245b3bad5e3864219a826f9780c8cb3319dd16a57ce5c5e9ba47f91771999b9f`) к оригинальной сборке `4cc3ce4` из бэкапа `/Users/leo/Backups/tv-yandex-audio-sync/2026-12-08-pre-selfheal/`. Исходники в репозитории также возвращены к `4cc3ce4` (снятие `IP_TOS=0xB8` ухудшало доставку во время загрузок видео на YouTube).
