@@ -1,7 +1,16 @@
 #!/bin/sh
-# VOX drops LAN packets when its radio repeatedly listens on a P2P channel.
+# VOX Wi-Fi stability guard:
+# 1. Disable Realtek 88x2cu TX A-MPDU (keep RX A-MPDU at full speed) so a single
+#    dropped RF frame never stalls the router's Block Ack reorder buffer for 170-300 ms.
+# 2. Prevent P2P off-channel listening from dropping LAN audio packets.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 log=/tmp/vox-audio-wifi.log
+
+log_msg() {
+  tail -19 "$log" > "$log.new" 2>/dev/null
+  printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$log.new"
+  mv -f "$log.new" "$log"
+}
 
 case "${1:-start}" in
   start)
@@ -13,7 +22,33 @@ case "${1:-start}" in
 esac
 
 last_event=
+last_reassoc=0
 while sleep 4; do
+  if [ -w /proc/net/wlan/wlan0/ampdu_enable ]; then
+    cur_ampdu=$(cat /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null)
+    if [ "$cur_ampdu" != "0" ]; then
+      if echo 0 > /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null; then
+        log_msg "Disabled 88x2cu TX A-MPDU (ampdu_enable=0)"
+      fi
+    fi
+    if [ -r /proc/net/wlan/wlan0/all_sta_info ] && awk '
+      /macaddr:/ { assoc = 0; tx_ampdu = 0 }
+      /^state=0x1,/ { assoc = 1 }
+      /^ampdu_enable = 1$/ { tx_ampdu = 1 }
+      assoc && tx_ampdu { found = 1; exit 0 }
+      END { exit !found }
+    ' /proc/net/wlan/wlan0/all_sta_info 2>/dev/null; then
+      now_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+      if [ $((now_up - last_reassoc)) -ge 60 ] && \
+         wpa_cli -i wlan0 status 2>/dev/null | grep -qx 'wpa_state=COMPLETED'; then
+        last_reassoc=$now_up
+        if wpa_cli -i wlan0 reassociate >/dev/null 2>&1; then
+          log_msg "Reassociated wlan0 to clear active TX A-MPDU BA session"
+        fi
+      fi
+    fi
+  fi
+
   if [ -f /var/lib/webosbrew/disable-wifi-direct ]; then
     if connmanctl technologies 2>/dev/null | awk '
       /^\/net\/connman\/technology\// { p2p = ($0 == "/net/connman/technology/p2p") }
@@ -21,9 +56,7 @@ while sleep 4; do
       END { exit !enabled }
     '; then
       if connmanctl disable p2p >/dev/null 2>&1; then
-        tail -19 "$log" > "$log.new" 2>/dev/null
-        printf '%s Wi-Fi Direct disabled in ConnMan\n' "$(date -u +%FT%TZ)" >> "$log.new"
-        mv -f "$log.new" "$log"
+        log_msg "Wi-Fi Direct disabled in ConnMan"
       fi
     fi
     continue

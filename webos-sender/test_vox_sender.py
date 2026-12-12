@@ -236,7 +236,7 @@ class TestVoxAudioSenderV3(unittest.TestCase):
             [
                 (0xB8, b"reset_pkt", ("127.0.0.1", 12345)),
                 (0xB8, b"normal_pkt", ("127.0.0.1", 12345)),
-                (0x80, b"normal_pkt", ("127.0.0.1", 12345)),
+                (0x00, b"normal_pkt", ("127.0.0.1", 12345)),
             ],
         )
         self.assertEqual(sender.sock.tos, 0xB8)

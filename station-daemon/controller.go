@@ -215,8 +215,8 @@ func (c *SyncController) TargetQueueMs() float64 {
 	return q
 }
 
-// UpdateMeasuredAlsaBase continuously auto-calibrates H_measured = SpkLagMs - curQMs
-// so TargetQueueMs() always achieves exact lst == dstMs with sub-millisecond accuracy.
+// UpdateMeasuredAlsaBase continuously auto-calibrates H_measured = SpkLagMs - windowQMs
+// with damped slew so transient loopback/queue jitter cannot pump targetQ or drift.
 func (c *SyncController) UpdateMeasuredAlsaBase(spkLagMs, curQMs float64) {
 	h := spkLagMs - curQMs
 	if h < 4.0 || h > 95.0 {
@@ -224,7 +224,8 @@ func (c *SyncController) UpdateMeasuredAlsaBase(spkLagMs, curQMs float64) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.alsaBaseMs = 0.20*h + 0.80*c.alsaBaseMs
+	delta := math.Max(-1.5, math.Min(1.5, 0.05*(h-c.alsaBaseMs)))
+	c.alsaBaseMs += delta
 	c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
 }
 

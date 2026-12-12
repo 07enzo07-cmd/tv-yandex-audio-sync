@@ -504,6 +504,21 @@ func confirmTvWindows(current AcousticResult, recent []AcousticResult) (Acoustic
 	return AcousticResult{}, false
 }
 
+// confirmLongAcquireWindow accepts a 1200 ms clean-acquire fallback peak on quiet
+// playback (where musical harmonics keep contrast around 1.05..1.14) only when
+// PSR >= 6.0 and at least one earlier short window agreed within 6 ms.
+func confirmLongAcquireWindow(longRes AcousticResult, recent []AcousticResult) bool {
+	if !longRes.Valid || longRes.TvPsr < 6.0 || longRes.Contrast < 1.05 {
+		return false
+	}
+	for _, r := range recent {
+		if r.TvPsr >= 4.5 && math.Abs(r.TvLagMs-longRes.TvLagMs) <= 6.0 {
+			return true
+		}
+	}
+	return false
+}
+
 // HDMI startup requires three independent windows within the same 8 ms band.
 func confirmHDMIWindows(current AcousticResult, recent []AcousticResult) (AcousticResult, bool) {
 	if !current.Valid {
@@ -807,7 +822,24 @@ func main() {
 					}
 					time.Sleep(250 * time.Millisecond)
 				}
-				if !joined && acquireEpoch == atomic.LoadUint64(&playbackEpoch) && atomic.LoadInt64(&atomicIsMuted) == 0 {
+				if !joined && !hdmi && acquireEpoch == atomic.LoadUint64(&playbackEpoch) && atomic.LoadInt64(&atomicIsMuted) == 0 {
+					// Quiet playback (e.g. TV=4 at night) may miss short 420-500 ms windows with LOW_PSR.
+					// Reuse the ~1200 ms of already-captured clean silent audio before giving up (zero extra wait).
+					// Lower contrast (1.05) is safe when PSR >= 6.0 AND an earlier independent short window agreed within 6 ms.
+					res := acoustic.AnalyzeCleanTvLag(1200, false, 6.0, 1.05)
+					fmt.Fprintf(os.Stderr, "[acquire-long] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n",
+						res.TvLagMs, res.TvPsr, res.Contrast, res.RefRms, res.MicRms, res.Status)
+					if confirmLongAcquireWindow(res, recent[:min(sampleCount, len(recent))]) {
+						if ok, newDst, _, cmdSeq := ctrl.HandleAcquireResult(res, time.Now()); ok {
+							if !ctrl.IsLowLatencyHwMode() {
+								saveCalibratedDelay(newDst)
+							}
+							sendTelemetry(cmdSeq)
+							joined = true
+						}
+					}
+				}
+				if !joined && atomic.LoadInt64(&atomicIsMuted) == 0 && (acquireEpoch == atomic.LoadUint64(&playbackEpoch) || len(acquireTrigger) == 0) {
 					newDst, _, cmdSeq := ctrl.HandleAcquireTimeout(time.Now())
 					if !ctrl.IsLowLatencyHwMode() {
 						saveCalibratedDelay(newDst)
@@ -893,8 +925,7 @@ func main() {
 					}
 
 				} else if res.SpkConf >= 0.65 && res.SpkLagMs > 10.0 {
-					curQMs := float64(atomic.LoadInt64(&queuedBytes)+int64(player.PipeQueuedBytes())) / 192.0
-					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, curQMs)
+					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, queueMs)
 				}
 				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
 				if corrected {
@@ -1230,10 +1261,8 @@ func main() {
 				now := time.Now()
 				dt := now.Sub(lastPiTime).Seconds()
 				driftPpm := ctrl.UpdateClockDriftPI(errQMs, dt, syn3Stream.Load())
-				if actualHw {
-					windowQueueMs += math.Min(1, dt/0.65) * (curQMs - windowQueueMs)
-					trackQueueBits.Store(math.Float64bits(windowQueueMs))
-				}
+				windowQueueMs += math.Min(1, dt/0.65) * (curQMs - windowQueueMs)
+				trackQueueBits.Store(math.Float64bits(windowQueueMs))
 				lastPiTime = now
 
 				// Keep the sampling phase continuous while the queue servo changes its rate.

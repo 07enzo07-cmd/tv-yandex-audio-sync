@@ -662,3 +662,26 @@ func TestReorderBufferDualTidLateDuplicatesAndRestart(t *testing.T) {
 		t.Fatalf("expected restart reset=true len=1, got reset=%t len=%d", reset, len(ready))
 	}
 }
+
+func TestUpdateMeasuredAlsaBaseIsDampedAgainstSpikes(t *testing.T) {
+	ctrl := NewSyncController(60, true, false)
+	before := ctrl.TargetQueueMs()
+	// A sudden +30 ms loopback spike must move alsaBaseMs by at most 1.5 ms in one step
+	ctrl.UpdateMeasuredAlsaBase(90.0, 20.0) // h = 70 vs initial 25
+	after := ctrl.TargetQueueMs()
+	if delta := math.Abs(before - after); delta > 1.55 {
+		t.Fatalf("expected damped targetQ shift <= 1.5 ms, got %.2f ms (before=%.2f after=%.2f)", delta, before, after)
+	}
+}
+
+func TestConfirmLongAcquireWindowRequiresConsensus(t *testing.T) {
+	longPeak := AcousticResult{Valid: true, TvLagMs: 53.17, TvPsr: 7.74, Contrast: 1.09}
+	// Rejected with no agreeing short window
+	if confirmLongAcquireWindow(longPeak, []AcousticResult{{TvLagMs: 120.0, TvPsr: 5.5}}) {
+		t.Fatal("accepted long acquire peak without short-window consensus")
+	}
+	// Accepted when an earlier short window agreed within 6 ms with PSR >= 4.5
+	if !confirmLongAcquireWindow(longPeak, []AcousticResult{{TvLagMs: 56.72, TvPsr: 6.51}, {TvLagMs: 53.32, TvPsr: 5.66}}) {
+		t.Fatal("rejected long acquire peak despite strong short-window consensus")
+	}
+}

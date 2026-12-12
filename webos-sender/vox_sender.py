@@ -65,8 +65,8 @@ DEFAULT_SILENCE_TIMEOUT = 10.0
 DEFAULT_CONF_PATH = "/var/lib/webosbrew/vox_sync.conf"
 ORIG_TV_DELAY_FILE = "/tmp/vox_orig_tv_delay"
 
-PRIMARY_IP_TOS = 0xB8    # DSCP EF -> WMM AC_VO (TID 6)
-SECONDARY_IP_TOS = 0x80  # DSCP CS4 -> WMM AC_VI (TID 4, independent 802.11 Block Ack window)
+PRIMARY_IP_TOS = 0xB8    # DSCP EF -> WMM AC_VO (TID 6, skips TCP downloads)
+SECONDARY_IP_TOS = 0x00  # Best Effort -> WMM AC_BE (TID 0, full 802.11 retries, no AC_VO contention)
 
 try:
     import audioop
@@ -385,11 +385,11 @@ class VoxAudioSender:
         return header + pcm_chunk
 
     def send_audio_packet(self, pkt, session_reset=False):
-        """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_VI (0x80).
+        """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_BE (0x00).
 
-        Using two WMM TIDs (TID 6 + TID 4) gives independent 802.11 Block Ack reorder
-        windows on the Station's sprdwl_ng receiver, preventing a single dropped Wi-Fi
-        frame from stalling playback for the 170-185 ms BA reorder timeout.
+        Using two WMM TIDs (TID 6 AC_VO + TID 0 AC_BE) gives independent 802.11 Block Ack
+        reorder windows without high-priority AC_VI contention: AC_VO bypasses bulk TCP
+        downloads while AC_BE provides full 802.11 MAC retry coverage on brief RF glitches.
         """
         if not self.sock:
             return
@@ -710,6 +710,10 @@ class VoxAudioSender:
     def run(self, max_duration_sec=None):
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        except Exception:
+            pass
         try:
             self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)  # DSCP EF (AC_VO)
         except Exception:
