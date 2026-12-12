@@ -566,14 +566,31 @@ func main() {
 	closedLoop := isClosedLoopEnabled()
 	tvActEnabled := isTvActuatorEnabled()
 	initialDelay := getInitialDelayMs()
+	initialBassStrength := readBassBoostStrength()
+	var bassBoostBits atomic.Uint64
+	bassBoostBits.Store(math.Float64bits(initialBassStrength))
 	ctrl := NewSyncController(initialDelay, closedLoop, tvActEnabled)
 	acoustic := NewAcousticEstimator()
 	acoustic.StartPassiveDmaReader()
 
 	disableWifiPowerSave("wlan0")
 
-	fmt.Fprintf(os.Stderr, "[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
-		addr.String(), closedLoop, tvActEnabled, initialDelay, defaultAlsaBaseMs, defaultMinQMs, hwAlsaBaseMs, hwMinQMs)
+	fmt.Fprintf(os.Stderr, "[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
+		addr.String(), closedLoop, tvActEnabled, initialDelay, initialBassStrength, defaultAlsaBaseMs, defaultMinQMs, hwAlsaBaseMs, hwMinQMs)
+
+	// Poll /data/audiosync/bass_boost once per second for click-free live A/B toggling
+	go func() {
+		last := initialBassStrength
+		ticker := time.NewTicker(1 * time.Second)
+		for range ticker.C {
+			next := readBassBoostStrength()
+			if next != last {
+				last = next
+				bassBoostBits.Store(math.Float64bits(next))
+				fmt.Fprintf(os.Stderr, "[bass-dsp] strength=%.2f\n", next)
+			}
+		}
+	}()
 
 	var (
 		rxPkts              uint64
@@ -1067,7 +1084,9 @@ func main() {
 	// 6. Main Playback Loop with Seamless Fade-In JOIN, Instant Mute Fade-Out, and Separated PLL / Delay Slew
 	silence10ms := make([]byte, 1920) // 10 ms stereo S16_LE (one dmix period)
 	retimeBuf := make([]byte, 4096)
+	bassBuf := make([]byte, 4096)
 	softVolBuf := make([]byte, 4096)
+	bassDSP := NewBassEnhancer()
 	var softVol SoftVolume
 
 	for {
@@ -1141,6 +1160,7 @@ func main() {
 			}
 		}
 	joinReady:
+		bassDSP.Reset(math.Float64frombits(bassBoostBits.Load()))
 		softVol.Reset(int(atomic.LoadInt64(&atomicStationVolPct)))
 		ctrl.MarkJoined()
 		fmt.Fprintf(os.Stderr, "[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms\n",
@@ -1233,6 +1253,9 @@ func main() {
 					endG := (40.0 - fadeInMsLeft) / 40.0
 					out = applyFade(out, startG, endG)
 				}
+
+				// Psychoacoustic bass enhancement (Bankstown-style: 48 Hz HPF + 105 Hz shelf + 50–120 Hz harmonics + soft limiter)
+				out = bassDSP.ProcessPCM(out, bassBuf, math.Float64frombits(bassBoostBits.Load()))
 
 				// In direct hw:0,0 mode, ALSA softvol is bypassed -> apply smooth dB software volume
 				if player.IsHwMode() {
