@@ -150,6 +150,8 @@ type BassEnhancer struct {
 	// Main stereo path: sub-sonic protection + warm upper-bass shelf
 	subHPF   [2]biquad
 	lowShelf [2]biquad
+	// High-volume excursion protection HPF (90 Hz), smoothly engaged above 75% Station volume
+	protHPF [2]biquad
 
 	// Sidechain mono path: extract 50–120 Hz fundamental
 	extHPF biquad
@@ -160,7 +162,33 @@ type BassEnhancer struct {
 	harmLPF biquad
 
 	currentStrength float64
+	currentProt     float64
 	initialized     bool
+}
+
+// volumeLoudnessScale tapers psychoacoustic bass boost down at high Station volumes
+// (65% -> 95%) so the small 42 mm Mini 2 driver stays warm at normal listening levels
+// without rattling or saturating the amplifier near 100% (0 dBFS).
+func volumeLoudnessScale(volPct int) float64 {
+	if volPct <= 65 {
+		return 1.0
+	}
+	if volPct >= 95 {
+		return 0.0
+	}
+	return float64(95-volPct) / 30.0
+}
+
+// highVolumeProtection ramps from 0.0 at <=75% Station volume to 1.0 at 100%,
+// engaging a 90 Hz excursion-protection HPF and -2.5 dB headroom trim.
+func highVolumeProtection(volPct int) float64 {
+	if volPct <= 75 {
+		return 0.0
+	}
+	if volPct >= 100 {
+		return 1.0
+	}
+	return float64(volPct-75) / 25.0
 }
 
 func NewBassEnhancer() *BassEnhancer {
@@ -172,9 +200,11 @@ func NewBassEnhancer() *BassEnhancer {
 func (be *BassEnhancer) initFilters() {
 	hpfSub := designButterworthHPF(bassSampleRate, 48.0)
 	shelf := designLowShelf(bassSampleRate, 105.0, 2.5, 0.707)
+	hpfProt := designButterworthHPF(bassSampleRate, 90.0)
 	for ch := 0; ch < 2; ch++ {
 		be.subHPF[ch] = hpfSub
 		be.lowShelf[ch] = shelf
+		be.protHPF[ch] = hpfProt
 	}
 	be.extHPF = designButterworthHPF(bassSampleRate, 50.0)
 	be.extLPF = designButterworthLPF(bassSampleRate, 120.0)
@@ -190,12 +220,14 @@ func (be *BassEnhancer) Reset(strength float64) {
 	for ch := 0; ch < 2; ch++ {
 		be.subHPF[ch].reset()
 		be.lowShelf[ch].reset()
+		be.protHPF[ch].reset()
 	}
 	be.extHPF.reset()
 	be.extLPF.reset()
 	be.harmHPF.reset()
 	be.harmLPF.reset()
 	be.currentStrength = clampBassStrength(strength)
+	be.currentProt = 0
 	be.initialized = true
 }
 
@@ -209,18 +241,25 @@ func clampBassStrength(s float64) float64 {
 	return s
 }
 
-// ProcessPCM enhances stereo S16_LE 48 kHz PCM from src into dst with smooth click-free
-// wet/dry ramping toward targetStrength (0.0 = bit-exact bypass, 1.0 = balanced default).
+// ProcessPCM enhances stereo S16_LE 48 kHz PCM at nominal listening volume (60%).
 func (be *BassEnhancer) ProcessPCM(src, dst []byte, targetStrength float64) []byte {
-	target := clampBassStrength(targetStrength)
+	return be.ProcessPCMForVolume(src, dst, targetStrength, 60)
+}
+
+// ProcessPCMForVolume enhances stereo S16_LE 48 kHz PCM from src into dst with smooth
+// click-free ramping and automatic high-volume driver/amplifier protection above 65–75% volume.
+func (be *BassEnhancer) ProcessPCMForVolume(src, dst []byte, targetStrength float64, volPct int) []byte {
+	target := clampBassStrength(targetStrength) * volumeLoudnessScale(volPct)
+	protTarget := highVolumeProtection(volPct)
 	if !be.initialized {
 		be.Reset(target)
+		be.currentProt = protTarget
 	}
 	if len(src) == 0 {
 		return src
 	}
-	// Bit-exact bypass when completely off and already ramped down.
-	if target == 0 && be.currentStrength == 0 {
+	// Bit-exact bypass when completely off and high-volume protection is inactive.
+	if target == 0 && be.currentStrength == 0 && protTarget == 0 && be.currentProt == 0 {
 		return src
 	}
 	if cap(dst) < len(src) {
@@ -229,13 +268,15 @@ func (be *BassEnhancer) ProcessPCM(src, dst []byte, targetStrength float64) []by
 	dst = dst[:len(src)]
 
 	frames := len(src) / 4
-	// ~20 ms smooth ramp for click-free live toggling between presets
+	// ~20 ms smooth ramp for click-free live toggling between presets & volume steps
 	const maxStepPerFrame = 1.0 / (bassSampleRate * 0.020)
 	// Harmonic blend gain at strength=1.0 (tuned for warm, non-boomy Mini 2 bass)
 	const harmonicMix = 0.48
 	const invScale = 1.0 / 32768.0
+	useProt := protTarget > 0 || be.currentProt > 0
 
 	s := be.currentStrength
+	p := be.currentProt
 	for i := 0; i < frames; i++ {
 		diff := target - s
 		if diff > maxStepPerFrame {
@@ -246,17 +287,34 @@ func (be *BassEnhancer) ProcessPCM(src, dst []byte, targetStrength float64) []by
 			s = target
 		}
 
+		pdiff := protTarget - p
+		if pdiff > maxStepPerFrame {
+			p += maxStepPerFrame
+		} else if pdiff < -maxStepPerFrame {
+			p -= maxStepPerFrame
+		} else {
+			p = protTarget
+		}
+
 		offL := i * 4
 		offR := offL + 2
 		inL := float64(int16(binary.LittleEndian.Uint16(src[offL:offL+2]))) * invScale
 		inR := float64(int16(binary.LittleEndian.Uint16(src[offR:offR+2]))) * invScale
 
+		baseL, baseR := inL, inR
+		if useProt {
+			protL := be.protHPF[0].process(inL)
+			protR := be.protHPF[1].process(inR)
+			baseL = inL + p*(protL-inL)
+			baseR = inR + p*(protR-inR)
+		}
+
 		// 1. Main path: sub-sonic HPF + warm 105 Hz low-shelf
-		wetL := be.lowShelf[0].process(be.subHPF[0].process(inL))
-		wetR := be.lowShelf[1].process(be.subHPF[1].process(inR))
+		wetL := be.lowShelf[0].process(be.subHPF[0].process(baseL))
+		wetR := be.lowShelf[1].process(be.subHPF[1].process(baseR))
 
 		// 2. Sidechain mono fundamental (50–120 Hz)
-		mono := 0.5 * (inL + inR)
+		mono := 0.5 * (baseL + baseR)
 		bass := be.extLPF.process(be.extHPF.process(mono))
 
 		// 3. Smooth psychoacoustic harmonic synthesis (no cusp clicks at zero):
@@ -271,9 +329,10 @@ func (be *BassEnhancer) ProcessPCM(src, dst []byte, targetStrength float64) []by
 		// 4. Band-pass harmonics (95–260 Hz) to strip DC offset and harsh upper harmonics
 		harm := be.harmLPF.process(be.harmHPF.process(harmRaw)) * harmonicMix
 
-		// 5. Blend dry + wet by strength s (supports 0.0..1.5 smoothly) and soft-limit
-		outL := softLimit(inL + s*((wetL-inL)+harm))
-		outR := softLimit(inR + s*((wetR-inR)+harm))
+		// 5. Blend dry + wet by volume-scaled strength s, apply high-volume headroom trim (-2.5 dB @ 100%), and soft-limit
+		outGain := 1.0 - 0.25*p
+		outL := softLimit((baseL + s*((wetL-baseL)+harm)) * outGain)
+		outR := softLimit((baseR + s*((wetR-baseR)+harm)) * outGain)
 
 		qL := math.Round(outL * 32767.0)
 		if qL > 32767.0 {
@@ -292,5 +351,6 @@ func (be *BassEnhancer) ProcessPCM(src, dst []byte, targetStrength float64) []by
 		binary.LittleEndian.PutUint16(dst[offR:offR+2], uint16(int16(qR)))
 	}
 	be.currentStrength = s
+	be.currentProt = p
 	return dst
 }

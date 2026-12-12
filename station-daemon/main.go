@@ -1283,8 +1283,9 @@ func main() {
 					out = applyFade(out, startG, endG)
 				}
 
-				// Psychoacoustic bass enhancement (Bankstown-style: 48 Hz HPF + 105 Hz shelf + 50–120 Hz harmonics + soft limiter)
-				out = bassDSP.ProcessPCM(out, bassBuf, math.Float64frombits(bassBoostBits.Load()))
+				// Psychoacoustic bass enhancement with automatic high-volume driver protection
+				// (rolls off bass boost 65%->95% and engages 90 Hz excursion HPF + -2.5 dB headroom 75%->100%)
+				out = bassDSP.ProcessPCMForVolume(out, bassBuf, math.Float64frombits(bassBoostBits.Load()), int(atomic.LoadInt64(&atomicStationVolPct)))
 
 				// In direct hw:0,0 mode, ALSA softvol is bypassed -> apply smooth dB software volume
 				if player.IsHwMode() {

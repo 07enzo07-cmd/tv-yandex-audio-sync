@@ -167,6 +167,53 @@ func TestBassEnhancerSoftLimiterPreventsClipping(t *testing.T) {
 	}
 }
 
+func TestBassEnhancerHighVolumeProtectionPreventsOverdrive(t *testing.T) {
+	// 1. At 50 Hz (deep sub-bass that rattles a 42 mm driver at 100% volume),
+	//    100% volume must roll off bass boost and attenuate by >10 dB vs input.
+	src50 := genStereoSine(50.0, 0.9, 48000)
+	be := NewBassEnhancer()
+	be.Reset(0.0)
+	out100 := be.ProcessPCMForVolume(src50, nil, 1.0, 100)
+
+	const skip = 12000
+	in50 := dftMagnitude(src50, 50.0, skip)
+	got50 := dftMagnitude(out100, 50.0, skip)
+	attenDB := 20.0 * math.Log10(got50/in50)
+	if attenDB > -10.0 {
+		t.Fatalf("expected >10 dB sub-bass protection at 100%% volume, got %+.2f dB", attenDB)
+	}
+	// Harmonics must be rolled off at 100% volume
+	h2 := dftMagnitude(out100, 100.0, skip)
+	if h2 > 0.005 {
+		t.Fatalf("expected bass harmonics rolled off at 100%% volume, got 100 Hz=%.5f", h2)
+	}
+
+	// 2. Full-scale 1 kHz midrange at 100% volume must stay cleanly below -2.4 dBFS (~0.76)
+	//    without clipping or harmonic distortion.
+	src1k := genStereoSine(1000.0, 1.0, 24000)
+	be2 := NewBassEnhancer()
+	be2.Reset(0.0)
+	out1k := be2.ProcessPCMForVolume(src1k, nil, 1.0, 100)
+	var peak int
+	for i := 4800; i < len(out1k)/4; i++ {
+		s := int(int16(binary.LittleEndian.Uint16(out1k[i*4 : i*4+2])))
+		if s < 0 {
+			s = -s
+		}
+		if s > peak {
+			peak = s
+		}
+	}
+	if peak > int(math.Ceil(0.76*32767.0)) {
+		t.Fatalf("expected -2.5 dB headroom ceiling at 100%% volume, got peak=%d", peak)
+	}
+	out1kMag := dftMagnitude(out1k, 1000.0, 4800)
+	h2k := dftMagnitude(out1k, 2000.0, 4800)
+	if h2k/out1kMag > 0.002 {
+		t.Fatalf("unexpected 1 kHz distortion at 100%% volume: %.5f", h2k/out1kMag)
+	}
+}
+
 func BenchmarkBassEnhancer5msPacket(b *testing.B) {
 	src := genStereoSine(75.0, 0.4, 240) // 5 ms @ 48 kHz stereo
 	dst := make([]byte, len(src))
