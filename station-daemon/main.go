@@ -26,22 +26,16 @@ const (
 	hwGuardMaxGap = 300 * time.Millisecond
 )
 
-func getInitialDelayMs() int {
-	target := 65 // Safe low-latency default for webOS (dmix 1920/480 + aplay 960/240 -> H_min~35ms)
+func getInitialDelayMs() (int, bool) {
+	target := 65 // Safe low-latency default for webOS (dmix 1920/480 + aplay 1440/480)
 	data, err := os.ReadFile("/data/audiosync/delay_ms")
 	if err == nil {
 		str := strings.TrimSpace(string(data))
 		if val, err := strconv.Atoi(str); err == nil && val >= defaultMinStationMs && val <= maxStationMs {
-			target = val
+			return val, true
 		}
 	}
-	return target
-}
-
-func saveCalibratedDelay(delayMs int) {
-	if delayMs >= defaultMinStationMs && delayMs <= maxStationMs {
-		_ = os.WriteFile("/data/audiosync/delay_ms", []byte(strconv.Itoa(delayMs)), 0644)
-	}
+	return target, false
 }
 
 func isClosedLoopEnabled() bool {
@@ -103,13 +97,13 @@ func (p *Player) StartWithFallback(wantHw bool) (actualHw bool, err error) {
 			p.mu.Unlock()
 			select {
 			case exitErr := <-ch:
-				fmt.Fprintf(os.Stderr, "[station-rx] hw:0,0 busy/exited early (%v) -> falling back to default (dmix 1920/480)\n", exitErr)
+				logf("[station-rx] hw:0,0 busy/exited early (%v) -> falling back to default (dmix 1920/480)\n", exitErr)
 				p.Stop()
 			case <-time.After(40 * time.Millisecond):
 				return true, nil
 			}
 		} else {
-			fmt.Fprintf(os.Stderr, "[station-rx] hw:0,0 start error (%v) -> falling back to default (dmix 1920/480)\n", err)
+			logf("[station-rx] hw:0,0 start error (%v) -> falling back to default (dmix 1920/480)\n", err)
 		}
 	}
 	err = p.startDevice(false)
@@ -174,7 +168,7 @@ func (p *Player) startDevice(hwMode bool) error {
 	}
 
 	if err := prioritizePlayback(cmd.Process.Pid); err != nil {
-		fmt.Fprintf(os.Stderr, "[aplay-priority] %v\n", err)
+		logf("[aplay-priority] %v\n", err)
 	}
 
 	exitedCh := make(chan error, 1)
@@ -191,9 +185,9 @@ func (p *Player) startDevice(hwMode bool) error {
 			low := strings.ToLower(line)
 			if strings.Contains(low, "underrun") || strings.Contains(low, "xrun") {
 				p.alsaXruns.Add(1)
-				fmt.Fprintf(os.Stderr, "[alsa-xrun] %s\n", line)
+				logf("[alsa-xrun] %s\n", line)
 			} else if strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "invalid") || strings.Contains(low, "busy") {
-				fmt.Fprintf(os.Stderr, "[aplay-err] %s\n", line)
+				logf("[aplay-err] %s\n", line)
 			}
 		}
 	}(stderrPipe)
@@ -548,20 +542,21 @@ func main() {
 		port = os.Args[1]
 	}
 
-	logFile, err := os.OpenFile("/tmp/station-rx.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	rotLog, err := NewRotatingLog("/tmp/station-rx.log", stationLogMaxBytes)
 	if err == nil {
-		os.Stderr = logFile
+		setLogOutput(rotLog)
+		defer rotLog.Close()
 	}
 	ensureLowLatAsoundMount()
 
 	addr, err := net.ResolveUDPAddr("udp4", "0.0.0.0:"+port)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ResolveUDPAddr error: %v\n", err)
+		logf("ResolveUDPAddr error: %v\n", err)
 		os.Exit(1)
 	}
 	conn, err := net.ListenUDP("udp4", addr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ListenUDP error: %v\n", err)
+		logf("ListenUDP error: %v\n", err)
 		os.Exit(1)
 	}
 	defer conn.Close()
@@ -575,12 +570,19 @@ func main() {
 		<-stop
 		volWorker.Stop()
 		player.Stop()
+		if rotLog != nil {
+			_ = rotLog.Close()
+		}
 		os.Exit(0)
 	}()
 
 	closedLoop := isClosedLoopEnabled()
 	tvActEnabled := isTvActuatorEnabled()
-	initialDelay := getInitialDelayMs()
+	initialDelay, delayOnDisk := getInitialDelayMs()
+	delayPersister := newDelayStore("/data/audiosync/delay_ms", initialDelay, delayOnDisk)
+	saveCalibratedDelay := func(delayMs int) {
+		delayPersister.SaveIfChanged(delayMs)
+	}
 	initialBassStrength := readBassBoostStrength()
 	var bassBoostBits atomic.Uint64
 	bassBoostBits.Store(math.Float64bits(initialBassStrength))
@@ -590,7 +592,7 @@ func main() {
 
 	disableWifiPowerSave("wlan0")
 
-	fmt.Fprintf(os.Stderr, "[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
+	logf("[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
 		addr.String(), closedLoop, tvActEnabled, initialDelay, initialBassStrength, defaultAlsaBaseMs, defaultMinQMs, hwAlsaBaseMs, hwMinQMs)
 
 	// Poll /data/audiosync/bass_boost once per second for click-free live A/B toggling
@@ -602,7 +604,7 @@ func main() {
 			if next != last {
 				last = next
 				bassBoostBits.Store(math.Float64bits(next))
-				fmt.Fprintf(os.Stderr, "[bass-dsp] strength=%.2f\n", next)
+				logf("[bass-dsp] strength=%.2f\n", next)
 			}
 		}
 	}()
@@ -702,14 +704,16 @@ func main() {
 		})
 		_, _ = conn.WriteToUDP(sak2[:], dst)
 
-		// Also send legacy SACK for Android v2 / legacy clients
-		legacy := EncodeLegacySack(
-			uint16(snap.ReqDtvMs),
-			uint16(snap.DstMs),
-			int16(math.Round(snap.ErrMs*10)),
-			uint16(math.Round(snap.Conf*1000)),
-		)
-		_, _ = conn.WriteToUDP(legacy[:], dst)
+		// Send legacy SACK only to Android v2 / legacy SYNC clients (avoid duplicate acks for SYN3)
+		if !syn3Stream.Load() {
+			legacy := EncodeLegacySack(
+				uint16(snap.ReqDtvMs),
+				uint16(snap.DstMs),
+				int16(math.Round(snap.ErrMs*10)),
+				uint16(math.Round(snap.Conf*1000)),
+			)
+			_, _ = conn.WriteToUDP(legacy[:], dst)
+		}
 	}
 
 	// Trigger silent ACQUIRE sequence (keeps speaker silent 0.4..2.0s to measure clean L_tv)
@@ -732,7 +736,7 @@ func main() {
 			}
 			gapMs := (time.Now().UnixNano() - last) / int64(time.Millisecond)
 			if gapMs > 1500 && (player.IsRunning() || ctrl.State() != StateIdle) {
-				fmt.Fprintf(os.Stderr, "[station-rx] Standby/silence (%d ms without packets) -> releasing ALSA for Alice.\n", gapMs)
+				logf("[station-rx] Standby/silence (%d ms without packets) -> releasing ALSA for Alice.\n", gapMs)
 				atomic.StoreInt32(&acquireActive, 0)
 				player.Stop()
 				drainQueue()
@@ -747,6 +751,8 @@ func main() {
 		ticker := time.NewTicker(500 * time.Millisecond)
 		var trackEpoch uint64
 		var lastHandledBurst int64
+		var lastTrackLogAt time.Time
+		var lastTrackStatus string
 		for {
 			select {
 			case reason := <-acquireTrigger:
@@ -761,7 +767,7 @@ func main() {
 				ctrl.EnterAcquire(reason)
 				acquireEpoch := atomic.LoadUint64(&playbackEpoch)
 				sendTelemetry(0)
-				fmt.Fprintf(os.Stderr, "[acquire] Started silent capture (%s)\n", reason)
+				logf("[acquire] Started silent capture (%s)\n", reason)
 
 				acoustic.ResetAccumulator()
 				probeWindows := []int{420, 500, 480}
@@ -795,7 +801,7 @@ func main() {
 					if acquireEpoch != atomic.LoadUint64(&playbackEpoch) {
 						break
 					}
-					fmt.Fprintf(os.Stderr, "[acquire-check] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n", res.TvLagMs, res.TvPsr, res.Contrast, res.RefRms, res.MicRms, res.Status)
+					logf("[acquire-check] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n", res.TvLagMs, res.TvPsr, res.Contrast, res.RefRms, res.MicRms, res.Status)
 					candidate, ready := confirm(res, recent[:])
 					recent[sampleCount%len(recent)] = res
 					sampleCount++
@@ -811,7 +817,7 @@ func main() {
 						continue
 					}
 					res = candidate
-					fmt.Fprintf(os.Stderr, "[acquire-confirmed] independent TV peak %.2f ms\n", res.TvLagMs)
+					logf("[acquire-confirmed] independent TV peak %.2f ms\n", res.TvLagMs)
 					if ok, newDst, _, cmdSeq := ctrl.HandleAcquireResult(res, time.Now()); ok {
 						if !ctrl.IsLowLatencyHwMode() {
 							saveCalibratedDelay(newDst)
@@ -827,7 +833,7 @@ func main() {
 					// Reuse the ~1200 ms of already-captured clean silent audio before giving up (zero extra wait).
 					// Lower contrast (1.05) is safe when PSR >= 6.0 AND an earlier independent short window agreed within 6 ms.
 					res := acoustic.AnalyzeCleanTvLag(1200, false, 6.0, 1.05)
-					fmt.Fprintf(os.Stderr, "[acquire-long] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n",
+					logf("[acquire-long] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n",
 						res.TvLagMs, res.TvPsr, res.Contrast, res.RefRms, res.MicRms, res.Status)
 					if confirmLongAcquireWindow(res, recent[:min(sampleCount, len(recent))]) {
 						if ok, newDst, _, cmdSeq := ctrl.HandleAcquireResult(res, time.Now()); ok {
@@ -848,7 +854,7 @@ func main() {
 				}
 				drainQueue()
 				atomic.StoreInt32(&acquireActive, 0)
-				fmt.Fprintf(os.Stderr, "[acquire] Complete -> JOIN (dst=%d ms, hw=%t, state=%s, elapsed_ms=%d)\n", ctrl.TargetDelayMs(), ctrl.IsLowLatencyHwMode(), ctrl.State(), time.Since(started).Milliseconds())
+				logf("[acquire] Complete -> JOIN (dst=%d ms, hw=%t, state=%s, elapsed_ms=%d)\n", ctrl.TargetDelayMs(), ctrl.IsLowLatencyHwMode(), ctrl.State(), time.Since(started).Milliseconds())
 
 			case <-ticker.C:
 				// Check manual diagnostic probe trigger: /data/audiosync/cmd_probe
@@ -863,7 +869,7 @@ func main() {
 					acoustic.ResetAccumulator()
 					time.Sleep(time.Duration(durMs) * time.Millisecond)
 					res := acoustic.AnalyzeCleanTvLag(min(durMs, 1500), false, 5.0, 1.10)
-					fmt.Fprintf(os.Stderr, "[probe] ltv=%.2f psr=%.2f contrast=%.2f peak_idx=%d rms_ref=%.5f rms_mic=%.5f status=%s\n",
+					logf("[probe] ltv=%.2f psr=%.2f contrast=%.2f peak_idx=%d rms_ref=%.5f rms_mic=%.5f status=%s\n",
 						res.TvLagMs, res.TvPsr, res.Contrast, res.PeakIdx, res.RefRms, res.MicRms, res.Status)
 					atomic.StoreInt32(&acquireActive, 0)
 					continue
@@ -876,7 +882,7 @@ func main() {
 						oldD := ctrl.TargetDelayMs()
 						ctrl.SetStationDelayManual(oldD + step)
 						saveCalibratedDelay(ctrl.TargetDelayMs())
-						fmt.Fprintf(os.Stderr, "[diag-cmd] MANUAL STEP: %+d ms (%d -> %d ms)\n", step, oldD, ctrl.TargetDelayMs())
+						logf("[diag-cmd] MANUAL STEP: %+d ms (%d -> %d ms)\n", step, oldD, ctrl.TargetDelayMs())
 					}
 				}
 
@@ -908,7 +914,13 @@ func main() {
 				if ctrl.IsLowLatencyHwMode() && targetMs < 200 {
 					trackWindowMs = 480
 				}
-				res := acoustic.AnalyzeTrackSync(trackWindowMs, float64(targetMs))
+				hdmi := atomic.LoadInt32(&atomicLowLatFlag) != 0
+				var res AcousticResult
+				if hdmi {
+					res = acoustic.AnalyzeTrackLoopbackOnly(trackWindowMs, float64(targetMs))
+				} else {
+					res = acoustic.AnalyzeTrackSync(trackWindowMs, float64(targetMs))
+				}
 				if epoch != atomic.LoadUint64(&playbackEpoch) || !player.IsRunning() || burstRecoveryUntil.Load() != burst {
 					continue
 				}
@@ -920,24 +932,28 @@ func main() {
 				if ctrl.IsLowLatencyHwMode() {
 					h, changed := ctrl.CalibrateHardwareDelay(res, queueMs, now)
 					if changed {
-						fmt.Fprintf(os.Stderr, "[acoustic-sync] loopback calibration H=%.1f ms targetQ=%.1f ms\n",
+						logf("[acoustic-sync] loopback calibration H=%.1f ms targetQ=%.1f ms\n",
 							h, ctrl.TargetQueueMs())
 					}
 
 				} else if res.SpkConf >= 0.65 && res.SpkLagMs > 10.0 {
 					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, queueMs)
 				}
-				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, atomic.LoadInt32(&atomicLowLatFlag) != 0)
+				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, hdmi)
 				if corrected {
 					acoustic.ResetAccumulator()
-					fmt.Fprintf(os.Stderr, "[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
+					logf("[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
+					if !ctrl.IsLowLatencyHwMode() {
+						saveCalibratedDelay(newDst)
+					}
 				}
 				if res.Valid || res.SpkConf >= 0.55 {
-					fmt.Fprintf(os.Stderr, "[track] epoch=%d hw=%t spk=%.1f tv=%.1f err=%.1f psr=%.1f contrast=%.2f status=%s dst=%d\n",
-						atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.TvLagMs, res.AcousticErr, res.TvPsr, res.Contrast, res.Status, newDst)
-				}
-				if !ctrl.IsLowLatencyHwMode() {
-					saveCalibratedDelay(newDst)
+					if res.Valid || corrected || res.Status != lastTrackStatus || now.Sub(lastTrackLogAt) >= 5*time.Second {
+						lastTrackLogAt = now
+						lastTrackStatus = res.Status
+						logf("[track] epoch=%d hw=%t spk=%.1f tv=%.1f err=%.1f psr=%.1f contrast=%.2f status=%s dst=%d\n",
+							atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.TvLagMs, res.AcousticErr, res.TvPsr, res.Contrast, res.Status, newDst)
+					}
 				}
 				sendTelemetry(0)
 			}
@@ -984,7 +1000,7 @@ func main() {
 			// Check TVAP control packet
 			if tvap, ok := ParseTvapPacket(buf[:n]); ok {
 				ctrl.HandleTvap(tvap)
-				fmt.Fprintf(os.Stderr, "[tvap] applied=%d ms status=%d seq=%d\n", tvap.AppliedTvDelayMs, tvap.Status, tvap.CmdSeq)
+				logf("[tvap] applied=%d ms status=%d seq=%d\n", tvap.AppliedTvDelayMs, tvap.Status, tvap.CmdSeq)
 				continue
 			}
 
@@ -1028,7 +1044,7 @@ func main() {
 			if mutedOrZero {
 				if atomic.SwapInt64(&atomicIsMuted, 1) == 0 {
 					atomic.StoreInt32(&muteFadeReq, 1)
-					fmt.Fprintf(os.Stderr, "[station-rx] Instant Mute/0%% volume received -> fade-out & pause (ALSA Master preserved)\n")
+					logf("[station-rx] Instant Mute/0%% volume received -> fade-out & pause (ALSA Master preserved)\n")
 				}
 				continue
 			} else {
@@ -1061,7 +1077,7 @@ func main() {
 				burstRecoveryUntil.Store(0)
 			} else if pkt.ProtoVer == 3 && gap >= int64(burstGapThreshold) {
 				burstRecoveryUntil.Store(nowNano + int64(burstRecoveryDuration))
-				fmt.Fprintf(os.Stderr, "[burst-recovery] seq=%d receive_gap_ms=%.1f\n", pkt.Seq, float64(gap)/float64(time.Millisecond))
+				logf("[burst-recovery] seq=%d receive_gap_ms=%.1f\n", pkt.Seq, float64(gap)/float64(time.Millisecond))
 			}
 			ready, majorReset := reorder.Push(pkt)
 			if (majorReset || lowLatChanged) && !startAcquire {
@@ -1089,25 +1105,37 @@ func main() {
 		}
 	}()
 
-	// 5. Honest Atomic Telemetry Logger (every 5 seconds)
+	// 5. Honest Atomic Telemetry Logger (every 5s active; throttled to 60s in steady IDLE)
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
+		var lastIdleLogAt time.Time
+		var lastTelState SyncState = 255
+		var lastTelRx uint64
 		for range ticker.C {
 			rx := atomic.LoadUint64(&rxPkts)
 			if rx == 0 {
 				continue
 			}
+			now := time.Now()
 			qMs := float64(atomic.LoadInt64(&queuedBytes)+int64(player.PipeQueuedBytes())) / 192.0
-			snap := ctrl.Snapshot(qMs, time.Now())
+			snap := ctrl.Snapshot(qMs, now)
+			if snap.State == StateIdle && rx == lastTelRx && lastTelState == StateIdle && now.Sub(lastIdleLogAt) < 60*time.Second {
+				continue
+			}
+			lastTelState = snap.State
+			lastTelRx = rx
+			if snap.State == StateIdle {
+				lastIdleLogAt = now
+			}
 			var validRate float64
 			if snap.TotalChecks > 0 {
 				validRate = float64(snap.ValidCount) / float64(snap.TotalChecks)
 			}
-			fmt.Fprintf(os.Stderr, "[tel] state=%s cl=%t hw=%t ltv=%.1f lst=%.1f err=%+.1f conf=%.2f age_ms=%d vrate=%.2f dst=%d dtv=%d q_ms=%.1f drift=%.0fppm max_rx_gap_ms=%.1f | rx=%d drop=%d xrun=%d starv=%d plc=%d loss=%d reord=%d dup=%d rel=%d hw_fill=%d reason=%s\n",
+			logf("[tel] state=%s cl=%t hw=%t ltv=%.1f lst=%.1f err=%+.1f conf=%.2f age_ms=%d vrate=%.2f dst=%d dtv=%d q_ms=%.1f drift=%.0fppm max_rx_gap_ms=%.1f | rx=%d drop=%d xrun=%d starv=%d plc=%d loss=%d reord=%d dup=%d rel=%d hw_fill=%d reason=%s\n",
 				snap.State, snap.ClosedLoop, snap.HwMode, snap.LtvMs, snap.LstMs, snap.ErrMs, snap.Conf, snap.LastValidAgeMs,
 				validRate, snap.DstMs, snap.DtvMs, snap.QMs, snap.DriftPpm, float64(maxPacketGapNs.Swap(0))/float64(time.Millisecond),
 				rx, atomic.LoadUint64(&droppedPkts), player.AlsaXruns(), atomic.LoadUint64(&appStarvation),
-				atomic.LoadUint64(&plcFrames), reorder.LossCount, reorder.ReorderCnt, reorder.DupCount, atomic.LoadUint64(&silenceRelease),
+				atomic.LoadUint64(&plcFrames), reorder.LossCount.Load(), reorder.ReorderCnt.Load(), reorder.DupCount.Load(), atomic.LoadUint64(&silenceRelease),
 				atomic.LoadUint64(&hwConcealment), snap.Reason)
 		}
 	}()
@@ -1169,7 +1197,7 @@ func main() {
 		wantHw := controllerHw && isExclusiveHwAllowed()
 		actualHw, err := player.StartWithFallback(wantHw)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[station-rx] aplay start failed: %v\n", err)
+			logf("[station-rx] aplay start failed: %v\n", err)
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
@@ -1191,10 +1219,11 @@ func main() {
 			}
 		}
 	joinReady:
-		bassDSP.Reset(math.Float64frombits(bassBoostBits.Load()))
-		softVol.Reset(int(atomic.LoadInt64(&atomicStationVolPct)))
+		initVolPct := int(atomic.LoadInt64(&atomicStationVolPct))
+		bassDSP.ResetForVolume(math.Float64frombits(bassBoostBits.Load()), initVolPct)
+		softVol.Reset(initVolPct)
 		ctrl.MarkJoined()
-		fmt.Fprintf(os.Stderr, "[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms\n",
+		logf("[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms\n",
 			actualHw, ctrl.State(), ctrl.TargetDelayMs(), ctrl.TargetQueueMs())
 
 		emaQMs := ctrl.TargetQueueMs()
@@ -1304,7 +1333,7 @@ func main() {
 				hasPrevious, previousGap = true, f.isPLC
 
 				if err := player.Write(out); err != nil {
-					fmt.Fprintf(os.Stderr, "[station-rx] aplay write failed: %v\n", err)
+					logf("[station-rx] aplay write failed: %v\n", err)
 					player.Stop()
 					break
 				}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/binary"
-	"fmt"
 	"math"
 	"math/bits"
 	"os"
@@ -59,16 +58,8 @@ type AcousticResult struct {
 
 type AcousticEstimator struct {
 	// Atomic 64-bit fields MUST be at the top of struct for 8-byte alignment on 32-bit ARM (ARMv7):
-	micWritePos        uint64
-	refWritePos        uint64
-	lastTvLagTenthsMs  int64
-	lastSpkLagTenthsMs int64
-	lastErrTenthsMs    int64
-	lastConfidence     int64
-	lastMicRmsPermille int64
-	lastSpkRmsPermille int64
-	packetsRx          uint64
-	lastValidUnixMs    int64
+	micWritePos uint64
+	refWritePos uint64
 
 	refMu sync.Mutex
 	dmaMu sync.Mutex
@@ -80,11 +71,14 @@ type AcousticEstimator struct {
 	micRing     [4][historyFrames]float32
 	spkLoopRing [historyFrames]float32
 
-	// Pre-allocated FFT buffers
-	fftA    []complex128
-	fftB    []complex128
-	fftCorr []complex128
-	corrMag []float64
+	// Pre-allocated window & FFT scratch buffers (avoids 384 KB / 500 ms GC churn on ARMv7)
+	winRefBuf []float32
+	winSpkBuf []float32
+	winMicBuf [4][]float32
+	fftA      []complex128
+	fftB      []complex128
+	fftCorr   []complex128
+	corrMag   []float64
 
 	// Accumulative weighted GCC-PHAT state for TRACK / ACQUIRE
 	accumCorr   []float64
@@ -97,13 +91,19 @@ type AcousticEstimator struct {
 }
 
 func NewAcousticEstimator() *AcousticEstimator {
-	return &AcousticEstimator{
+	ae := &AcousticEstimator{
+		winRefBuf: make([]float32, fftSize/2),
+		winSpkBuf: make([]float32, fftSize/2),
 		fftA:      make([]complex128, fftSize),
 		fftB:      make([]complex128, fftSize),
 		fftCorr:   make([]complex128, fftSize),
 		corrMag:   make([]float64, fftSize),
 		accumCorr: make([]float64, fftSize),
 	}
+	for ch := 0; ch < 4; ch++ {
+		ae.winMicBuf[ch] = make([]float32, fftSize/2)
+	}
+	return ae
 }
 
 func (ae *AcousticEstimator) ResetAccumulator() {
@@ -170,14 +170,14 @@ func (ae *AcousticEstimator) StartPassiveDmaReader() {
 		for {
 			devMem, err := os.OpenFile("/dev/mem", os.O_RDONLY|syscall.O_SYNC, 0)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[acoustic-dma] open /dev/mem failed: %v\n", err)
+				logf("[acoustic-dma] open /dev/mem failed: %v\n", err)
 				time.Sleep(3 * time.Second)
 				continue
 			}
 
 			regs, err := syscall.Mmap(int(devMem.Fd()), augePhysBase, augeMapSize, syscall.PROT_READ, syscall.MAP_SHARED)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[acoustic-dma] mmap audiobus regs failed: %v\n", err)
+				logf("[acoustic-dma] mmap audiobus regs failed: %v\n", err)
 				_ = devMem.Close()
 				time.Sleep(3 * time.Second)
 				continue
@@ -186,7 +186,7 @@ func (ae *AcousticEstimator) StartPassiveDmaReader() {
 			micsPhys := binary.LittleEndian.Uint32(regs[toddrAStartOff : toddrAStartOff+4])
 			spkPhys := binary.LittleEndian.Uint32(regs[toddrBStartOff : toddrBStartOff+4])
 			if micsPhys == 0 || spkPhys == 0 || (micsPhys&0xfff) != 0 || (spkPhys&0xfff) != 0 {
-				fmt.Fprintf(os.Stderr, "[acoustic-dma] invalid TODDR addrs: mics=0x%08x, spk=0x%08x\n", micsPhys, spkPhys)
+				logf("[acoustic-dma] invalid TODDR addrs: mics=0x%08x, spk=0x%08x\n", micsPhys, spkPhys)
 				_ = syscall.Munmap(regs)
 				_ = devMem.Close()
 				time.Sleep(3 * time.Second)
@@ -208,7 +208,7 @@ func (ae *AcousticEstimator) StartPassiveDmaReader() {
 				continue
 			}
 
-			fmt.Fprintf(os.Stderr, "[acoustic-dma] Zero-syscall MMAP active: TODDR_A(mics)=0x%08x, TODDR_B(spk)=0x%08x\n",
+			logf("[acoustic-dma] Zero-syscall MMAP active: TODDR_A(mics)=0x%08x, TODDR_B(spk)=0x%08x\n",
 				micsPhys, spkPhys)
 
 			lastMicRingFrame := -1
@@ -249,9 +249,6 @@ func (ae *AcousticEstimator) StartPassiveDmaReader() {
 					availFrames = 480
 				}
 
-				var micSqSum, spkSqSum float64
-				var outSamples int
-
 				ae.dmaMu.Lock()
 				pos := ae.micWritePos
 				i := 0
@@ -277,30 +274,16 @@ func (ae *AcousticEstimator) StartPassiveDmaReader() {
 					spkVal := float32(spkSum) / (3.0 * 32768.0)
 					idx := pos & historyMask
 					ae.spkLoopRing[idx] = spkVal
-					var micEnergy float64
 					for ch := 0; ch < 4; ch++ {
-						mv := float32(mSum[ch]) / (3.0 * 32768.0)
-						ae.micRing[ch][idx] = mv
-						micEnergy += float64(mv * mv)
+						ae.micRing[ch][idx] = float32(mSum[ch]) / (3.0 * 32768.0)
 					}
 
 					pos++
-					micSqSum += micEnergy / 4
-					spkSqSum += float64(spkVal * spkVal)
-					outSamples++
 				}
 				lastMicRingFrame = (lastMicRingFrame + i) & (dmaMicsFrames - 1)
 				lastSpkRingFrame = (lastSpkRingFrame + i) & (dmaSpkFrames - 1)
 				atomic.StoreUint64(&ae.micWritePos, pos)
 				ae.dmaMu.Unlock()
-
-				if outSamples > 0 {
-					micRms := math.Sqrt(micSqSum / float64(outSamples))
-					spkRms := math.Sqrt(spkSqSum / float64(outSamples))
-					atomic.StoreInt64(&ae.lastMicRmsPermille, int64(math.Round(micRms*1000)))
-					atomic.StoreInt64(&ae.lastSpkRmsPermille, int64(math.Round(spkRms*1000)))
-				}
-				atomic.AddUint64(&ae.packetsRx, 1)
 			}
 
 			ticker.Stop()
@@ -397,10 +380,10 @@ func (ae *AcousticEstimator) extractWindow(winSamples int) (refSlice, spkSlice [
 	startMicPos := endMicPos - uint64(winSamples)
 	startRefPos := endRefPos - uint64(winSamples)
 
-	refSlice = make([]float32, winSamples)
-	spkSlice = make([]float32, winSamples)
+	refSlice = ae.winRefBuf[:winSamples]
+	spkSlice = ae.winSpkBuf[:winSamples]
 	for ch := 0; ch < 4; ch++ {
-		micSlices[ch] = make([]float32, winSamples)
+		micSlices[ch] = ae.winMicBuf[ch][:winSamples]
 	}
 
 	var rawRefSq float64
@@ -588,9 +571,6 @@ func (ae *AcousticEstimator) AnalyzeCleanTvLag(windowMs int, accumulate bool, mi
 	if psr >= minPsr && contrast >= minContrast && peak > 0.001 {
 		res.Valid = true
 		res.Status = "CLEAN_LOCKED"
-		atomic.StoreInt64(&ae.lastTvLagTenthsMs, int64(math.Round(res.TvLagMs*10)))
-		atomic.StoreInt64(&ae.lastConfidence, int64(math.Round(res.TvConf*1000)))
-		atomic.StoreInt64(&ae.lastValidUnixMs, time.Now().UnixMilli())
 	} else {
 		res.Status = "LOW_PSR"
 	}
@@ -664,6 +644,16 @@ func removeLocalSpeaker(mic, spk []float32) bool {
 }
 
 func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelayMs float64) AcousticResult {
+	return ae.analyzeTrackSync(windowMs, expectedStationDelayMs, false)
+}
+
+// AnalyzeTrackLoopbackOnly measures only the Station digital loopback lag (ref -> TODDR_B),
+// skipping the 4-channel microphone FFTs when live TV peak tracking is disabled (e.g. HDMI).
+func (ae *AcousticEstimator) AnalyzeTrackLoopbackOnly(windowMs int, expectedStationDelayMs float64) AcousticResult {
+	return ae.analyzeTrackSync(windowMs, expectedStationDelayMs, true)
+}
+
+func (ae *AcousticEstimator) analyzeTrackSync(windowMs int, expectedStationDelayMs float64, loopbackOnly bool) AcousticResult {
 	ae.dspMu.Lock()
 	defer ae.dspMu.Unlock()
 
@@ -679,18 +669,23 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 	refSlice, spkSlice, micSlices, refRms, micRms, ok := ae.extractWindow(winSamples)
 	res.RefRms = refRms
 	res.MicRms = micRms
-	if !ok || refRms < 0.0015 || micRms < 0.00002 {
+	if !ok || refRms < 0.0015 || (!loopbackOnly && micRms < 0.00002) {
 		return res
 	}
 
 	refEnergy := preEmphasis(refSlice)
 	spkEnergy := preEmphasis(spkSlice)
-	var micEnergy float64
-	for ch := 0; ch < 4; ch++ {
-		micEnergy += preEmphasis(micSlices[ch])
-	}
-	if refEnergy < 0.0005 || micEnergy < 1e-6 {
+	if refEnergy < 0.0005 {
 		return res
+	}
+	if !loopbackOnly {
+		var micEnergy float64
+		for ch := 0; ch < 4; ch++ {
+			micEnergy += preEmphasis(micSlices[ch])
+		}
+		if micEnergy < 1e-6 {
+			return res
+		}
 	}
 
 	// 1. FFT of reference
@@ -756,12 +751,16 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 		}
 		if res.SpkConf >= 0.50 {
 			res.SpkLagMs = float64(bestSpkS)/16.0 + deltaLoopMs
-			atomic.StoreInt64(&ae.lastSpkLagTenthsMs, int64(math.Round(res.SpkLagMs*10)))
 		}
 	}
 
 	if res.SpkConf < 0.55 {
 		res.Status = "NO_SPK"
+		return res
+	}
+	if loopbackOnly {
+		res.InOverlap = true
+		res.Status = "LOOPBACK_ONLY"
 		return res
 	}
 
@@ -872,10 +871,6 @@ func (ae *AcousticEstimator) AnalyzeTrackSync(windowMs int, expectedStationDelay
 	if psr >= 7.5 && contrast >= 1.25 && peak > 0.001 {
 		res.Valid = true
 		res.Status = "TV_DETECTED"
-		atomic.StoreInt64(&ae.lastTvLagTenthsMs, int64(math.Round(res.TvLagMs*10)))
-		atomic.StoreInt64(&ae.lastErrTenthsMs, int64(math.Round(res.AcousticErr*10)))
-		atomic.StoreInt64(&ae.lastConfidence, int64(math.Round(res.TvConf*1000)))
-		atomic.StoreInt64(&ae.lastValidUnixMs, time.Now().UnixMilli())
 	} else {
 		// No distinct TV peak outside overlap -> TV is likely within overlap zone (HOLD)
 		res.InOverlap = true

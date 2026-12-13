@@ -300,8 +300,10 @@ class VoxAudioSender:
         self.bytes_sent = 0
         self.sacks_received = 0
         self.silence_pauses = 0
+        self.tx_errors = 0
 
         self.sock = None
+        self.sock_be = None
         self.capture_proc = None
         self.luna_vol_proc = None
         self.luna_pwr_proc = None
@@ -387,9 +389,8 @@ class VoxAudioSender:
     def send_audio_packet(self, pkt, session_reset=False):
         """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_BE (0x00).
 
-        Using two WMM TIDs (TID 6 AC_VO + TID 0 AC_BE) gives independent 802.11 Block Ack
-        reorder windows without high-priority AC_VI contention: AC_VO bypasses bulk TCP
-        downloads while AC_BE provides full 802.11 MAC retry coverage on brief RF glitches.
+        Uses a dedicated secondary UDP socket pre-set to IP_TOS=0x00 (zero per-packet
+        setsockopt syscalls and zero TOS race with the SACK/TVAP listener thread).
         """
         if not self.sock:
             return
@@ -397,18 +398,24 @@ class VoxAudioSender:
         try:
             self.sock.sendto(pkt, dst)
         except Exception:
-            pass
+            self.tx_errors += 1
         if self.cfg.get("dual_tid", True) and not session_reset:
-            try:
-                self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)
-                self.sock.sendto(pkt, dst)
-            except Exception:
-                pass
-            finally:
+            if self.sock_be is not None:
                 try:
-                    self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)
+                    self.sock_be.sendto(pkt, dst)
                 except Exception:
-                    pass
+                    self.tx_errors += 1
+            else:
+                try:
+                    self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)
+                    self.sock.sendto(pkt, dst)
+                except Exception:
+                    self.tx_errors += 1
+                finally:
+                    try:
+                        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)
+                    except Exception:
+                        pass
 
     def send_mute_burst(self, seq, sample_index, count=5):
         """Send 5x is_muted=1 control packets over ~25ms before pausing TX for instant Station mute."""
@@ -603,7 +610,7 @@ class VoxAudioSender:
         output = settings.get("soundOutput") if isinstance(settings, dict) else None
         if reply.get("returnValue") is not True or not isinstance(output, str) or not output:
             return False
-        bluetooth = output in {"bt_soundbar", "tv_speaker_bluetooth", "tv_speaker_bt_surround"}
+        bluetooth = output in {"bt_soundbar", "tv_speaker_bluetooth", "tv_speaker_bt_surround", "bt_atmos"}
         if bluetooth != self.bluetooth_output:
             self.bluetooth_output = bluetooth
             print(f"[*] Bluetooth audio output {'active' if bluetooth else 'inactive'}", flush=True)
@@ -707,6 +714,20 @@ class VoxAudioSender:
             buf.extend(chunk)
         return bytes(buf)
 
+    @staticmethod
+    def trim_log_fd_if_needed(fd=1, max_bytes=1048576):
+        """Keep redirected stdout logfile bounded (<=1 MB) in-place without closing the fd."""
+        try:
+            st = os.fstat(fd)
+            if (st.st_mode & 0o170000) == 0o100000 and st.st_size >= max_bytes:
+                sys.stdout.flush()
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                return True
+        except OSError:
+            pass
+        return False
+
     def run(self, max_duration_sec=None):
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -719,6 +740,18 @@ class VoxAudioSender:
         except Exception:
             pass
         self.sock.setblocking(False)
+
+        if self.cfg.get("dual_tid", True):
+            self.sock_be = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.sock_be.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+            except Exception:
+                pass
+            try:
+                self.sock_be.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)  # Best Effort (AC_BE)
+            except Exception:
+                pass
+            self.sock_be.setblocking(False)
 
         # Initial synchronous volume query
         try:
@@ -764,6 +797,8 @@ class VoxAudioSender:
         start_time = time.monotonic()
         last_audio_time = start_time
         last_stat_time = start_time
+        last_log_trim_time = start_time
+        last_stat_streaming = None
         is_transmitting = False
         need_session_reset = True
 
@@ -858,14 +893,20 @@ class VoxAudioSender:
                                 print(f"[-] Pausing SYN3 TX ({reason}) -> Station ALSA released.", flush=True)
                                 gc.collect()
 
-                        if now - last_stat_time >= 5.0:
+                        stat_interval = 5.0 if is_transmitting else 60.0
+                        if (now - last_stat_time >= stat_interval) or (last_stat_streaming != is_transmitting):
                             last_stat_time = now
+                            last_stat_streaming = is_transmitting
+                            if now - last_log_trim_time >= 60.0:
+                                last_log_trim_time = now
+                                self.trim_log_fd_if_needed()
                             elapsed = now - start_time
                             pps = self.packets_sent / elapsed if elapsed > 0 else 0
                             st_name = STATE_NAMES.get(self.live_state, str(self.live_state))
                             tx_str = "STREAMING" if is_transmitting else "IDLE_PAUSED"
+                            err_suffix = f" tx_err={self.tx_errors}" if self.tx_errors > 0 else ""
                             print(
-                                f"[{tx_str}] TX={self.packets_sent} ({pps:.1f} pps, RMS={rms}) | "
+                                f"[{tx_str}] TX={self.packets_sent} ({pps:.1f} pps, RMS={rms}{err_suffix}) | "
                                 f"App={self.foreground_app_id or '-'} LowLat={int(self.low_latency_mode)} "
                                 f"TV={self.tv_volume} ST={self.station_volume_pct}% Mute={self.is_muted} | "
                                 f"SAK2: {st_name} Dst={self.live_station_delay_ms}ms Ltv={self.live_ltv_ms:.1f}ms "
@@ -907,12 +948,14 @@ class VoxAudioSender:
                     except Exception:
                         pass
                 setattr(self, proc_attr, None)
-        if self.sock:
-            try:
-                self.sock.close()
-            except Exception:
-                pass
-            self.sock = None
+        for sock_attr in ("sock", "sock_be"):
+            s = getattr(self, sock_attr, None)
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                setattr(self, sock_attr, None)
         print(f"[*] VoxAudioSender v3.0 stopped cleanly. Total packets: {self.packets_sent}.", flush=True)
 
 

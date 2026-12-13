@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"math"
+	"sync/atomic"
 )
 
 const (
@@ -210,13 +211,15 @@ func EncodeLegacySack(reqTvDelayMs, stationDelayMs uint16, errTenths int16, conf
 // ReorderBuffer handles up to windowSize out-of-order UDP packets, drops duplicates,
 // and emits PLC silence markers on packet loss.
 type ReorderBuffer struct {
+	// Atomic 64-bit counters at top of struct for 8-byte alignment on 32-bit ARMv7.
+	LossCount  atomic.Uint64
+	ReorderCnt atomic.Uint64
+	DupCount   atomic.Uint64
+
 	windowSize int
 	hasInit    bool
 	expected   uint32
 	slots      map[uint32]AudioPacket
-	LossCount  uint64
-	ReorderCnt uint64
-	DupCount   uint64
 }
 
 func NewReorderBuffer(windowSize int) *ReorderBuffer {
@@ -274,7 +277,7 @@ func (rb *ReorderBuffer) Push(pkt AudioPacket) (ready []AudioPacket, majorReset 
 			rb.expected = pkt.Seq + 1
 			return []AudioPacket{pkt}, true
 		}
-		rb.DupCount++
+		rb.DupCount.Add(1)
 		return nil, false
 	}
 
@@ -303,11 +306,11 @@ func (rb *ReorderBuffer) Push(pkt AudioPacket) (ready []AudioPacket, majorReset 
 
 	// Future packet (diff > 0): buffer it
 	if _, exists := rb.slots[pkt.Seq]; exists {
-		rb.DupCount++
+		rb.DupCount.Add(1)
 		return nil, false
 	}
 	rb.slots[pkt.Seq] = pkt
-	rb.ReorderCnt++
+	rb.ReorderCnt.Add(1)
 
 	// If gap exceeds windowSize, advance expected and emit PLC markers for missing packets
 	for int32(pkt.Seq-rb.expected) >= int32(rb.windowSize) {
@@ -315,7 +318,7 @@ func (rb *ReorderBuffer) Push(pkt AudioPacket) (ready []AudioPacket, majorReset 
 			delete(rb.slots, rb.expected)
 			ready = append(ready, existing)
 		} else {
-			rb.LossCount++
+			rb.LossCount.Add(1)
 			plc := AudioPacket{
 				ProtoVer: pkt.ProtoVer,
 				Seq:      rb.expected,

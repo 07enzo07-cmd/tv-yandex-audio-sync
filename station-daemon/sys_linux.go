@@ -3,7 +3,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -20,9 +19,9 @@ func prioritizePlayback(pid int) error {
 	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -5)
 }
 
-// ensureLowLatAsoundMount reversibly bind-mounts /data/audiosync/asound.lowlat.conf (dmix 960/240)
-// onto /etc/asound.conf and cleanly respawns maind --mediad (supervised by quasar_launcher2)
-// ONLY when newly mounted so both Alice and aplay share the 960/240 dmix IPC without EINVAL.
+// ensureLowLatAsoundMount reversibly bind-mounts /data/audiosync/asound.lowlat.conf (dmix 1920/480)
+// onto /etc/asound.conf (stock 4096/1024) and cleanly respawns maind --mediad (supervised by
+// quasar_launcher2) ONLY when newly mounted so both Alice and aplay share the 1920/480 dmix IPC.
 func ensureLowLatAsoundMount() {
 	const src = "/data/audiosync/asound.lowlat.conf"
 	const dst = "/etc/asound.conf"
@@ -35,12 +34,12 @@ func ensureLowLatAsoundMount() {
 		}
 	}
 	if err := syscall.Mount(src, dst, "", syscall.MS_BIND, ""); err != nil {
-		fmt.Fprintf(os.Stderr, "[alsa-init] bind-mount %s -> %s skipped: %v\n", src, dst, err)
+		logf("[alsa-init] bind-mount %s -> %s skipped: %v\n", src, dst, err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "[alsa-init] bind-mounted %s -> %s (dmix 960/240)\n", src, dst)
+	logf("[alsa-init] bind-mounted %s -> %s (dmix 1920/480)\n", src, dst)
 
-	// Respawn maind --mediad so it opens the new 960/240 dmix_spk IPC cleanly (quasar_launcher2 restarts it in <1s)
+	// Respawn maind --mediad so it opens the new 1920/480 dmix_spk IPC cleanly (quasar_launcher2 restarts it in <1s)
 	out, err := exec.Command("sh", "-c", `ps | grep "maind --mediad" | grep -v grep | awk '{print $1}'`).Output()
 	if err == nil {
 		for _, pidStr := range strings.Fields(string(out)) {
@@ -48,7 +47,7 @@ func ensureLowLatAsoundMount() {
 		}
 		if len(strings.Fields(string(out))) > 0 {
 			time.Sleep(1500 * time.Millisecond)
-			fmt.Fprintf(os.Stderr, "[alsa-init] respawned maind --mediad for 960/240 dmix IPC alignment\n")
+			logf("[alsa-init] respawned maind --mediad for 1920/480 dmix IPC alignment\n")
 		}
 	}
 }

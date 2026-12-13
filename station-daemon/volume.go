@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -120,11 +119,11 @@ func newVolumeWorkerWithApply(applyFn func(tvVol, pct int) error) *VolumeWorker 
 func applyAmixerMaster(tvVol, pct int) error {
 	out, err := exec.Command("amixer", "set", "Master", fmt.Sprintf("%d%%", pct)).CombinedOutput()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[volume] amixer set Master %d%% failed: %v (%s)\n",
+		logf("[volume] amixer set Master %d%% failed: %v (%s)\n",
 			pct, err, strings.TrimSpace(string(out)))
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "[volume] TV %d -> Station %d%%\n", tvVol, pct)
+	logf("[volume] TV %d -> Station %d%%\n", tvVol, pct)
 	return nil
 }
 

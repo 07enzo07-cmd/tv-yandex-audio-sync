@@ -214,6 +214,12 @@ func (be *BassEnhancer) initFilters() {
 
 // Reset clears filter delay lines (call on stream JOIN / restart).
 func (be *BassEnhancer) Reset(strength float64) {
+	be.ResetForVolume(strength, 60)
+}
+
+// ResetForVolume clears filter delay lines and initializes both bass strength and
+// high-volume driver protection for the current Station volume percentage.
+func (be *BassEnhancer) ResetForVolume(strength float64, volPct int) {
 	if !be.initialized {
 		be.initFilters()
 	}
@@ -226,8 +232,8 @@ func (be *BassEnhancer) Reset(strength float64) {
 	be.extLPF.reset()
 	be.harmHPF.reset()
 	be.harmLPF.reset()
-	be.currentStrength = clampBassStrength(strength)
-	be.currentProt = 0
+	be.currentStrength = clampBassStrength(strength) * volumeLoudnessScale(volPct)
+	be.currentProt = highVolumeProtection(volPct)
 	be.initialized = true
 }
 

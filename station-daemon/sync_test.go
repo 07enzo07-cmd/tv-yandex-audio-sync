@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -66,8 +69,8 @@ func TestReorderBufferOutOfOrderAndLoss(t *testing.T) {
 	}
 	// Duplicate 2 ignored
 	rDup, _ := rb.Push(mk(2))
-	if len(rDup) != 0 || rb.DupCount != 1 {
-		t.Fatalf("expected duplicate ignored, got %v dup=%d", rDup, rb.DupCount)
+	if len(rDup) != 0 || rb.DupCount.Load() != 1 {
+		t.Fatalf("expected duplicate ignored, got %v dup=%d", rDup, rb.DupCount.Load())
 	}
 	// Loss of seq 4: pushing 5, 6, 7 forces PLC for seq 4
 	_, _ = rb.Push(mk(5))
@@ -645,8 +648,8 @@ func TestReorderBufferDualTidLateDuplicatesAndRestart(t *testing.T) {
 			t.Fatalf("late duplicate seq=%d triggered reset=%t len=%d", seq, reset, len(ready))
 		}
 	}
-	if rb.DupCount != 70 || rb.LossCount != 0 {
-		t.Fatalf("expected DupCount=70 LossCount=0, got dup=%d loss=%d", rb.DupCount, rb.LossCount)
+	if rb.DupCount.Load() != 70 || rb.LossCount.Load() != 0 {
+		t.Fatalf("expected DupCount=70 LossCount=0, got dup=%d loss=%d", rb.DupCount.Load(), rb.LossCount.Load())
 	}
 
 	// Genuine restart (seq=0 after expected=300, diff=-300 < -200) must reset cleanly
@@ -683,5 +686,83 @@ func TestConfirmLongAcquireWindowRequiresConsensus(t *testing.T) {
 	// Accepted when an earlier short window agreed within 6 ms with PSR >= 4.5
 	if !confirmLongAcquireWindow(longPeak, []AcousticResult{{TvLagMs: 56.72, TvPsr: 6.51}, {TvLagMs: 53.32, TvPsr: 5.66}}) {
 		t.Fatal("rejected long acquire peak despite strong short-window consensus")
+	}
+}
+
+func TestRotatingLogCapsTotalSize(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "station-rx.log")
+	rl, err := NewRotatingLog(path, 4096)
+	if err != nil {
+		t.Fatalf("NewRotatingLog failed: %v", err)
+	}
+	defer rl.Close()
+
+	line := bytes.Repeat([]byte("a"), 255)
+	line = append(line, '\n')
+	for i := 0; i < 60; i++ { // 15 KB written > 3x cap
+		if _, err := rl.Write(line); err != nil {
+			t.Fatalf("Write %d failed: %v", i, err)
+		}
+	}
+	stCur, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat current log: %v", err)
+	}
+	stBak, err := os.Stat(path + ".1")
+	if err != nil {
+		t.Fatalf("expected rotated backup .1: %v", err)
+	}
+	if stCur.Size() > 4096 || stBak.Size() > 4096 {
+		t.Fatalf("log exceeded cap: cur=%d bak=%d (max 4096 each)", stCur.Size(), stBak.Size())
+	}
+}
+
+func TestDelayStoreWritesOnlyOnChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "delay_ms")
+	if err := os.WriteFile(path, []byte("58"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ds := newDelayStore(path, 58, true)
+
+	// Unchanged value must NOT trigger a flash write
+	if ds.SaveIfChanged(58) {
+		t.Fatal("expected SaveIfChanged(58) to be a no-op when already persisted")
+	}
+	// Changed value must write atomically
+	if !ds.SaveIfChanged(62) {
+		t.Fatal("expected SaveIfChanged(62) to persist new value")
+	}
+	if ds.SaveIfChanged(62) {
+		t.Fatal("expected second SaveIfChanged(62) to be a no-op")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "62" {
+		t.Fatalf("expected file content '62', got %q err=%v", string(got), err)
+	}
+}
+
+func TestAnalyzeTrackLoopbackOnlyMeasuresSpeakerWithoutMics(t *testing.T) {
+	ae := NewAcousticEstimator()
+	seed := uint32(12345)
+	const n = 20000
+	const spkLag = 65 * 16 // 65 ms @ 16 kHz
+	for i := 0; i < n; i++ {
+		seed = seed*1664525 + 1013904223
+		s := float32(int32(seed>>16)-32768) / 32768.0 * 0.4
+		ae.refRing[i&historyMask] = s
+		if i >= spkLag {
+			ae.spkLoopRing[i&historyMask] = ae.refRing[(i-spkLag)&historyMask]
+		}
+		// Leave all 4 mic rings completely silent to prove loopback-only does not require mics
+	}
+	ae.refWritePos = n
+	ae.micWritePos = n
+	ae.hasRefOffset = true
+
+	res := ae.AnalyzeTrackLoopbackOnly(1000, 65.0)
+	if res.Status != "LOOPBACK_ONLY" || res.SpkConf < 0.65 || math.Abs(res.SpkLagMs-64.5) > 1.0 {
+		t.Fatalf("unexpected loopback-only result: %+v", res)
 	}
 }

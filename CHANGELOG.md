@@ -4,6 +4,18 @@
 
 ## 13 декабря 2026
 
+- **Техническая гигиена и оптимизация по итогам аудита (`station-daemon`, `webos-sender`, `deploy-webos.sh`, `rollback.sh`).**
+  - **Защита NAND-флеша Станции (`log_rotate.go`, `main.go`):** добавлен `delayStore.SaveIfChanged` с атомарной записью `.tmp → rename` — файл `/data/audiosync/delay_ms` теперь пишется на UBIFS-флеш **только при реальном изменении значения**, а не каждые 500 мс (~172 800 лишних записей/сутки полностью устранены).
+  - **Ограничение роста логов в RAM/`tmpfs` (`log_rotate.go`, `main.go`, `vox_sender.py`):**
+    - В `station-rx` встроен потокобезопасный ротатор `RotatingLog` (`512 КБ` активный + `512 КБ` `.1` = жёсткий потолок **≤ 1 МБ** в `tmpfs` RAM). Периодический вывод `[tel]` в устойчивом `IDLE` ограничен 1 строкой/мин, а повторяющийся `[track] HOLD_OVERLAP` — 1 строкой раз в 5 с.
+    - В `vox_sender.py` лог `[IDLE_PAUSED]` ограничен 1 строкой/мин и добавлена автоподрезка stdout-файла `trim_log_fd_if_needed` (потолок **≤ 1 МБ** без перезапуска).
+  - **Корректность и производительность (`protocol.go`, `acoustic_sync.go`, `bass_dsp.go`, `vox_sender.py`):**
+    - Счётчики `ReorderBuffer` (`LossCount`, `ReorderCnt`, `DupCount`) переведены на `atomic.Uint64` (устранён data race на 32-битном ARMv7).
+    - В `AcousticEstimator` буферы `extractWindow` переиспользуются без аллокаций (убрано `768 КБ/с` нагрузки на GC), удалены 8 write-only атомиков, а для HDMI добавлен быстрый путь `AnalyzeTrackLoopbackOnly` (пропускает 8 лишних микрофонных 32K FFT, т.к. на HDMI живые пики ТВ не меняют цель).
+    - Устаревший пакет `SACK` больше не дублируется к `SYN3`-клиентам (`!syn3Stream.Load()`), в `vox_sender.py` выделен отдельный сокет `sock_be` с `IP_TOS=0x00` (убрано 400 `setsockopt`/с), добавлены счётчик `tx_errors` и поддержка `bt_atmos`, а при `JOIN` `bassDSP.ResetForVolume` сразу инициализирует защиту под текущую громкость.
+  - **Деплой и уборка на устройствах:** в `deploy-webos.sh` добавлены деплой/перезапуск `81-vox-audio-wifi`, `go vet` и сохранение существующего `delay_ms`; в `rollback.sh` обновлён путь к `/Users/leo/Backups/tv-yandex-audio-sync/`; со Станции удалены устаревшие бинарники `station-rx.pre-hdmi-clean-20261125` и `audio-flight-recorder` (`+4,5 МБ` свободной NAND), с VOX — ноябрьские `*.pre-*` копии.
+  - **Проверка:** 37 тестов Go с `-race`, `go vet` (macOS + `linux/arm7`), 13 тестов Python и `sh -n` для всех скриптов пройдены. На живой Станции (`SHA-256 1699287426a13428eccdfade81a29dd94ed03b7e4b3668f8af4293b70bb3af45`) и VOX (`SHA-256 a26f5b4ae1824b6238e7c2f311f6b3ad826f35cac85202ce3e445da65776bcd7`) подтверждены неизменный mtime `/data/audiosync/delay_ms`, компактный лог (`2,4 КБ`), `dst=56 мс`, `xrun=0`, `loss=0`, `burst-recovery=0`, `+20` acks/5с и `81 МБ` доступной RAM.
+
 - **Адаптивная защита динамика Станции на высокой громкости в `bass_dsp.go` (`station-daemon`).**
   - **Причина хрипа при `TV=15` (`ST=100%`):** по логам сеть и синхронизация на `TV=15` были чистыми (`xrun=0`, `loss=0`, `max_rx_gap_ms=18.5–22.3 ms`), а новый LGSE-эквалайзер ТВ (`apply_lgse_bass.py`) работает после захвата `hw:0,12`. Хрип возникал из-за того, что `vox_sync.conf` выводит Станцию на `100%` (`amixer Master 255 = 0.00 dB`), а `bass_dsp.go` не учитывал громкость и продолжал подавать полный буст `+2,5 дБ @ 105 Гц` + 48% гармоник + мягкий ФВЧ 48 Гц прямо в 42-мм динамик на пределе мощности усилителя.
   - **Исправление:** в `station-daemon/bass_dsp.go` (`ProcessPCMForVolume`) и `main.go` добавлена плавная (20 мс без щелчков) зависимость от текущей громкости Станции:

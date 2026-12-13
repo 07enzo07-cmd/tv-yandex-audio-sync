@@ -241,6 +241,34 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         )
         self.assertEqual(sender.sock.tos, 0xB8)
 
+    def test_dual_tid_uses_dedicated_secondary_socket_without_setsockopt(self):
+        events = []
+
+        class DedicatedSock:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def setsockopt(self, *args):
+                raise AssertionError("setsockopt must not be called when sock_be is configured")
+
+            def sendto(self, data, addr):
+                events.append((self.tag, data, addr))
+
+        sender = VoxAudioSender(station_ip="127.0.0.1", station_port=12345, conf_path="/nonexistent")
+        sender.sock = DedicatedSock("vo")
+        sender.sock_be = DedicatedSock("be")
+        sender.send_audio_packet(b"p1", session_reset=False)
+        self.assertEqual(events, [("vo", b"p1", ("127.0.0.1", 12345)), ("be", b"p1", ("127.0.0.1", 12345))])
+
+    def test_bt_atmos_and_log_trim(self):
+        self.assertTrue(self.sender.handle_sound_output({"returnValue": True, "settings": {"soundOutput": "bt_atmos"}}))
+        self.assertTrue(self.sender.bluetooth_output)
+        with tempfile.TemporaryFile(mode="w+b") as tf:
+            tf.write(b"x" * 2048)
+            tf.flush()
+            self.assertTrue(VoxAudioSender.trim_log_fd_if_needed(tf.fileno(), max_bytes=1024))
+            self.assertEqual(os.fstat(tf.fileno()).st_size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

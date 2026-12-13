@@ -147,5 +147,5 @@ func disableWifiPowerSave(iface string) {
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "[wifi-ps] %s power_save disabled (nl80211=%t wext=%t)\n", iface, nlOK, wextOK)
+	logf("[wifi-ps] %s power_save disabled (nl80211=%t wext=%t)\n", iface, nlOK, wextOK)
 }
