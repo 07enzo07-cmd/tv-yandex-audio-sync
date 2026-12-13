@@ -470,40 +470,19 @@ func TestSyn3RateCorrectionAlsoWorksThroughDmix(t *testing.T) {
 	}
 }
 
-func TestLiveTrackingCorrectsOnlyConfirmedResidual(t *testing.T) {
-	ctrl := NewSyncController(100, true, false)
-	res := AcousticResult{Valid: true, TvLagMs: 120, SpkLagMs: 100, SpkConf: .9, AcousticErr: 20}
+func TestLiveTrackingNeverChasesRoomReflection(t *testing.T) {
+	// Replay Dec 13 runaway wall-reflection ladder (spk + 16.8 ms moving with dst):
+	// mixed-microphone playback must NEVER shift dst away from the clean ACQUIRE target.
+	ctrl := NewSyncController(76, true, false)
 	t0 := time.Now()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 6; i++ {
+		res := AcousticResult{
+			Valid: true, TvLagMs: 76 + 16.8, SpkLagMs: 76,
+			SpkConf: 0.95, TvConf: 1.0, AcousticErr: 16.8,
+		}
 		dst, changed := ctrl.HandleLiveTrackResult(res, t0.Add(time.Duration(i)*4*time.Second), false)
-		if i < 2 && (changed || dst != 100) || i == 2 && (!changed || dst != 112) {
-			t.Fatalf("window %d: dst=%d changed=%t", i, dst, changed)
-		}
-	}
-}
-
-func TestLiveTrackingRejectsDecayingBurstAndLoopbackSpike(t *testing.T) {
-	// Replay Dec 13 epoch=25 bug: ONE false 86.8 ms peak decaying over 3x 500 ms ticks (1.0 s)
-	// must NOT self-confirm and jump dst from 66 -> 78 ms.
-	ctrl := NewSyncController(66, true, false)
-	t0 := time.Now()
-	burst := []AcousticResult{
-		{Valid: true, TvLagMs: 86.8, SpkLagMs: 66.2, SpkConf: 0.9, AcousticErr: 20.5},
-		{Valid: true, TvLagMs: 86.8, SpkLagMs: 63.9, SpkConf: 0.9, AcousticErr: 22.8},
-		{Valid: true, TvLagMs: 86.8, SpkLagMs: 61.7, SpkConf: 0.9, AcousticErr: 25.1},
-	}
-	for i, res := range burst {
-		dst, changed := ctrl.HandleLiveTrackResult(res, t0.Add(time.Duration(i)*500*time.Millisecond), false)
-		if changed || dst != 66 {
-			t.Fatalf("decaying 500ms peak %d corrupted dst: dst=%d changed=%t", i, dst, changed)
-		}
-	}
-	// A transient loopback jump (spk=85.4 vs dst=66) must also be rejected even after 4 s spacing
-	spike := AcousticResult{Valid: true, TvLagMs: 64.9, SpkLagMs: 85.4, SpkConf: 0.9, AcousticErr: -20.5}
-	for i := 0; i < 4; i++ {
-		dst, changed := ctrl.HandleLiveTrackResult(spike, t0.Add(time.Duration(10+i*4)*time.Second), false)
-		if changed || dst != 66 {
-			t.Fatalf("loopback spike %d corrupted dst: dst=%d changed=%t", i, dst, changed)
+		if changed || dst != 76 {
+			t.Fatalf("window %d: room reflection corrupted dst=%d changed=%t", i, dst, changed)
 		}
 	}
 }

@@ -915,12 +915,10 @@ func main() {
 					trackWindowMs = 480
 				}
 				hdmi := atomic.LoadInt32(&atomicLowLatFlag) != 0
-				var res AcousticResult
-				if hdmi {
-					res = acoustic.AnalyzeTrackLoopbackOnly(trackWindowMs, float64(targetMs))
-				} else {
-					res = acoustic.AnalyzeTrackSync(trackWindowMs, float64(targetMs))
-				}
+				// During active playback, use clean digital loopback (TODDR_B) only.
+				// Mixed-mic correlation cannot reliably separate TV speakers from Station's
+				// own room reflections (~10..17 ms after SpkLag); clean silent ACQUIRE sets dst.
+				res := acoustic.AnalyzeTrackLoopbackOnly(trackWindowMs, float64(targetMs))
 				if epoch != atomic.LoadUint64(&playbackEpoch) || !player.IsRunning() || burstRecoveryUntil.Load() != burst {
 					continue
 				}
@@ -933,24 +931,13 @@ func main() {
 					logf("[acoustic-sync] loopback calibration H=%.1f ms targetQ=%.1f ms\n",
 						h, ctrl.TargetQueueMs())
 				}
-				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, hdmi)
-				if res.Valid && !hdmi {
-					// Reset GCC-PHAT accumulator after any live TV peak so the next
-					// confirmation >= 3.5 s later must come from fresh independent audio.
-					acoustic.ResetAccumulator()
-				}
-				if corrected {
-					logf("[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
-					if !ctrl.IsLowLatencyHwMode() {
-						saveCalibratedDelay(newDst)
-					}
-				}
-				if res.Valid || res.SpkConf >= 0.55 {
-					if res.Valid || corrected || res.Status != lastTrackStatus || now.Sub(lastTrackLogAt) >= 5*time.Second {
+				newDst, _ := ctrl.HandleLiveTrackResult(res, now, hdmi)
+				if res.SpkConf >= 0.55 {
+					if res.Status != lastTrackStatus || now.Sub(lastTrackLogAt) >= 5*time.Second {
 						lastTrackLogAt = now
 						lastTrackStatus = res.Status
-						logf("[track] epoch=%d hw=%t spk=%.1f tv=%.1f err=%.1f psr=%.1f contrast=%.2f status=%s dst=%d\n",
-							atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.TvLagMs, res.AcousticErr, res.TvPsr, res.Contrast, res.Status, newDst)
+						logf("[track] epoch=%d hw=%t spk=%.1f status=%s dst=%d\n",
+							atomic.LoadUint64(&playbackEpoch), ctrl.IsLowLatencyHwMode(), res.SpkLagMs, res.Status, newDst)
 					}
 				}
 				sendTelemetry(0)

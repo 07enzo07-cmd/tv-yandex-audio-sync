@@ -509,11 +509,11 @@ func (c *SyncController) ResetLiveTracking() {
 	c.trackPendingAt = time.Time{}
 }
 
-const (
-	liveConfirmMinSpacing = 3500 * time.Millisecond
-	liveConfirmMaxGap     = 25 * time.Second
-)
-
+// HandleLiveTrackResult updates digital loopback telemetry during playback without
+// mutating dst from mixed-microphone recordings. A room wall reflection of the
+// Station's own speaker (~10..17 ms after SpkLag) moves with dst and creates a
+// runaway ladder (56 -> 76 -> 88 -> 100 ms) if allowed to shift dst during playback.
+// Only clean silent ACQUIRE (stream start, unmute, resume, app switch) sets dst.
 func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time, hdmi bool) (int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -521,51 +521,11 @@ func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time
 	if res.SpkConf >= 0.55 {
 		c.lastLstMs = res.SpkLagMs
 	}
-	err := res.AcousticErr - targetErrMs
-	// Near overlap, residual Station sound can look like a second TV peak.
-	// On HDMI, only a clean startup measurement may change the TV target.
-	// Also reject ticks where the digital loopback itself jumped >12 ms from dst
-	// (transient beat-alias / queue spike) so reflections cannot corrupt dst.
-	if hdmi || !c.closedLoop || !res.Valid || math.Abs(err) <= 15 ||
-		(res.SpkLagMs > 0 && math.Abs(res.SpkLagMs-float64(c.dstMs)) > 12) {
-		if c.trackPendingCount > 0 && now.Sub(c.trackPendingAt) > liveConfirmMaxGap {
-			c.trackPendingCount = 0
-			c.trackPendingAt = time.Time{}
-		}
-		c.state = StateHold
-		c.reason = "live_hold"
-		return c.dstMs, false
-	}
-	// Require genuinely independent windows spaced >= 3.5 s apart so one decaying
-	// false peak inside the 8 s GCC-PHAT accumulator cannot self-confirm 3x in 1.5 s.
-	if c.trackPendingCount > 0 && now.Sub(c.trackPendingAt) < liveConfirmMinSpacing {
-		c.reason = "live_confirming"
-		return c.dstMs, false
-	}
-	if c.trackPendingCount > 0 && (now.Sub(c.trackPendingAt) > liveConfirmMaxGap ||
-		math.Abs(c.trackPendingTVMs-res.TvLagMs) > 6 || math.Abs(c.trackPendingErrMs-err) > 6) {
-		c.trackPendingCount = 0
-	}
-	c.trackPendingTVMs, c.trackPendingErrMs = res.TvLagMs, err
-	c.trackPendingAt = now
-	c.trackPendingCount++
-	if c.trackPendingCount < 3 {
-		c.reason = "live_confirming"
-		return c.dstMs, false
-	}
 	c.trackPendingCount = 0
 	c.trackPendingAt = time.Time{}
-	c.validCount++
-	c.hasLtv = true
-	c.ltvBaseMs = res.TvLagMs - float64(c.dtvMs)
-	c.ltvAt, c.lastValidAt, c.lastConf, c.lastErrMs = now, now, res.TvConf, res.AcousticErr
-	step := int(math.Round(math.Max(-12, math.Min(12, err))))
-	next := max(c.minStationMs, min(maxStationMs, c.dstMs+step))
-	changed := next != c.dstMs
-	c.dstMs = next
-	c.state = StateTrack
-	c.reason = "live_corrected"
-	return next, changed
+	c.state = StateHold
+	c.reason = "live_hold"
+	return c.dstMs, false
 }
 
 // HandleTvap updates confirmed TV speaker delay from TV's TVAP ack.
