@@ -4,6 +4,13 @@
 
 ## 13 декабря 2026
 
+- **Устранение ложного сдвига синхронизации `66 → 78 мс` от затухающего пика `accumCorr` (`station-daemon`).**
+  - **Причина (поймана по логу `station-rx.log.1` на `epoch=25`):** при живом воспроизведении Spotify один ложный пик на `86,8 мс` в 8-секундном накопителе GCC-PHAT (`decay=0.88`) сам себя подтверждал 3 раза подряд за 1,0 с (`psr: 10.0 → 8.9 → 8.0`), после чего `HandleLiveTrackResult` сдвигал `dst` с `66` на `78 мс` (+24 мс отставания от реального ТВ `54–56 мс`), записывал `78` в `delay_ms` и застревал в `HOLD_OVERLAP` на тихом `TV=4` (`psr=2.2–3.0 < 7.5`). Дополнительно сырой EMA `UpdateMeasuredAlsaBase` постепенно уводил `minStationMs` с `56` до `66 мс` из-за единичных выбросов `spk=85–96 мс`.
+  - **Исправление:**
+    1. В `controller.go` (`HandleLiveTrackResult`) и `main.go` введены обязательный интервал **≥ 3,5 с** между подтверждениями (`liveConfirmMinSpacing`), сброс накопителя `acoustic.ResetAccumulator()` после каждого живого пика `TV_DETECTED` (чтобы один затухающий пик физически не мог подтвердиться 3 раза) и отбраковка тиков, где цифровой лупбек `SpkLagMs` сам отклонился от `dst` более чем на `12 мс`.
+    2. В `controller.go` и `main.go` калибровка `alsaBaseMs` в `dmix` переведена с сырого EMA на медианный фильтр `CalibrateHardwareDelay` (медиана из 7 замеров с согласием ≥ 5/7 в пределах ±8 мс, шаг ±2 мс), полностью отсекающий выбросы `spk=85–96 мс`.
+  - **Проверка:** 38 тестов Go с `-race` (включая регрессионный `TestLiveTrackingRejectsDecayingBurstAndLoopbackSpike`), `go vet` (macOS + `linux/arm7`) и сборка ARMv7 (`SHA-256 5d8c6ba397144f9b73ef987d8165bbac1ac6715a947daaa3de7fc7667db57ae0`) пройдены. На живом Spotify (`TV=4`) Станция чисто поймала `ltv=54,17 мс → dst=56 мс`, медианный лупбек плавно свёл `H`/`targetQ`, `drop=0`, `xrun=0`, `loss=0`.
+
 - **Техническая гигиена и оптимизация по итогам аудита (`station-daemon`, `webos-sender`, `deploy-webos.sh`, `rollback.sh`).**
   - **Защита NAND-флеша Станции (`log_rotate.go`, `main.go`):** добавлен `delayStore.SaveIfChanged` с атомарной записью `.tmp → rename` — файл `/data/audiosync/delay_ms` теперь пишется на UBIFS-флеш **только при реальном изменении значения**, а не каждые 500 мс (~172 800 лишних записей/сутки полностью устранены).
   - **Ограничение роста логов в RAM/`tmpfs` (`log_rotate.go`, `main.go`, `vox_sender.py`):**

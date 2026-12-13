@@ -104,6 +104,7 @@ type SyncController struct {
 	trackPendingCount int
 	trackPendingTVMs  float64
 	trackPendingErrMs float64
+	trackPendingAt    time.Time
 	lastHwReacquireAt time.Time
 
 	// Separated Clock Drift PI state (±200 ppm)
@@ -229,17 +230,18 @@ func (c *SyncController) UpdateMeasuredAlsaBase(spkLagMs, curQMs float64) {
 	c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
 }
 
-// CalibrateHardwareDelay measures the Station path against its digital loopback.
-// Its TV target still comes from the microphones, including when the two speakers
-// are too close together for the mixed microphone recording to separate them.
+// CalibrateHardwareDelay measures the Station path against its digital loopback
+// using a 7-sample median with ±8 ms consensus (rejecting transient beat-alias spikes).
+// Works in both dmix and direct hw:0,0 modes.
 func (c *SyncController) CalibrateHardwareDelay(res AcousticResult, queueMs float64, now time.Time) (float64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.closedLoop || !c.lowLatencyHwMode || !c.hasLtv || now.Sub(c.ltvAt) > ltvCacheTTL {
+	if !c.closedLoop || (c.lowLatencyHwMode && (!c.hasLtv || now.Sub(c.ltvAt) > ltvCacheTTL)) ||
+		(!c.lowLatencyHwMode && (c.state == StateAcquire || c.state == StateIdle)) {
 		c.hardwareDelayCount = 0
 		return 0, false
 	}
-	if now.Sub(c.hardwareDelayAt) > 2*time.Second {
+	if now.Sub(c.hardwareDelayAt) > 3*time.Second {
 		c.hardwareDelayCount = 0
 	}
 	h := res.SpkLagMs - queueMs
@@ -265,7 +267,11 @@ func (c *SyncController) CalibrateHardwareDelay(res AcousticResult, queueMs floa
 		return 0, false
 	}
 	// Limit how fast a confirmed correction moves the playback queue.
-	slew := math.Max(-3, math.Min(3, median-c.alsaBaseMs))
+	maxSlew := 2.0
+	if c.lowLatencyHwMode {
+		maxSlew = 3.0
+	}
+	slew := math.Max(-maxSlew, math.Min(maxSlew, median-c.alsaBaseMs))
 	c.alsaBaseMs += slew
 	c.minStationMs = int(math.Ceil(c.alsaBaseMs + c.minQMs))
 	return c.alsaBaseMs, true
@@ -290,6 +296,7 @@ func (c *SyncController) EnterAcquire(reason string) {
 	defer c.mu.Unlock()
 	c.state = StateAcquire
 	c.trackPendingCount = 0
+	c.trackPendingAt = time.Time{}
 	c.hardwareDelayCount = 0
 	if reason == "session_reset" || reason == "low_lat_switch" {
 		c.hasLtv = false
@@ -499,7 +506,13 @@ func (c *SyncController) ResetLiveTracking() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.trackPendingCount = 0
+	c.trackPendingAt = time.Time{}
 }
+
+const (
+	liveConfirmMinSpacing = 3500 * time.Millisecond
+	liveConfirmMaxGap     = 25 * time.Second
+)
 
 func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time, hdmi bool) (int, bool) {
 	c.mu.Lock()
@@ -510,25 +523,38 @@ func (c *SyncController) HandleLiveTrackResult(res AcousticResult, now time.Time
 	}
 	err := res.AcousticErr - targetErrMs
 	// Near overlap, residual Station sound can look like a second TV peak.
-	// Keep the current target until the displacement clears that ambiguity.
 	// On HDMI, only a clean startup measurement may change the TV target.
-	// Digital loopback and queue regulation still run during playback.
-	if hdmi || !c.closedLoop || !res.Valid || math.Abs(err) <= 15 {
-		c.trackPendingCount = 0
+	// Also reject ticks where the digital loopback itself jumped >12 ms from dst
+	// (transient beat-alias / queue spike) so reflections cannot corrupt dst.
+	if hdmi || !c.closedLoop || !res.Valid || math.Abs(err) <= 15 ||
+		(res.SpkLagMs > 0 && math.Abs(res.SpkLagMs-float64(c.dstMs)) > 12) {
+		if c.trackPendingCount > 0 && now.Sub(c.trackPendingAt) > liveConfirmMaxGap {
+			c.trackPendingCount = 0
+			c.trackPendingAt = time.Time{}
+		}
 		c.state = StateHold
 		c.reason = "live_hold"
 		return c.dstMs, false
 	}
-	if math.Abs(c.trackPendingTVMs-res.TvLagMs) > 9 || math.Abs(c.trackPendingErrMs-err) > 9 {
+	// Require genuinely independent windows spaced >= 3.5 s apart so one decaying
+	// false peak inside the 8 s GCC-PHAT accumulator cannot self-confirm 3x in 1.5 s.
+	if c.trackPendingCount > 0 && now.Sub(c.trackPendingAt) < liveConfirmMinSpacing {
+		c.reason = "live_confirming"
+		return c.dstMs, false
+	}
+	if c.trackPendingCount > 0 && (now.Sub(c.trackPendingAt) > liveConfirmMaxGap ||
+		math.Abs(c.trackPendingTVMs-res.TvLagMs) > 6 || math.Abs(c.trackPendingErrMs-err) > 6) {
 		c.trackPendingCount = 0
 	}
 	c.trackPendingTVMs, c.trackPendingErrMs = res.TvLagMs, err
+	c.trackPendingAt = now
 	c.trackPendingCount++
 	if c.trackPendingCount < 3 {
 		c.reason = "live_confirming"
 		return c.dstMs, false
 	}
 	c.trackPendingCount = 0
+	c.trackPendingAt = time.Time{}
 	c.validCount++
 	c.hasLtv = true
 	c.ltvBaseMs = res.TvLagMs - float64(c.dtvMs)

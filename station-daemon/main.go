@@ -929,19 +929,17 @@ func main() {
 					ctrl.ResetLiveTracking()
 					continue
 				}
-				if ctrl.IsLowLatencyHwMode() {
-					h, changed := ctrl.CalibrateHardwareDelay(res, queueMs, now)
-					if changed {
-						logf("[acoustic-sync] loopback calibration H=%.1f ms targetQ=%.1f ms\n",
-							h, ctrl.TargetQueueMs())
-					}
-
-				} else if res.SpkConf >= 0.65 && res.SpkLagMs > 10.0 {
-					ctrl.UpdateMeasuredAlsaBase(res.SpkLagMs, queueMs)
+				if h, changed := ctrl.CalibrateHardwareDelay(res, queueMs, now); changed {
+					logf("[acoustic-sync] loopback calibration H=%.1f ms targetQ=%.1f ms\n",
+						h, ctrl.TargetQueueMs())
 				}
 				newDst, corrected := ctrl.HandleLiveTrackResult(res, now, hdmi)
-				if corrected {
+				if res.Valid && !hdmi {
+					// Reset GCC-PHAT accumulator after any live TV peak so the next
+					// confirmation >= 3.5 s later must come from fresh independent audio.
 					acoustic.ResetAccumulator()
+				}
+				if corrected {
 					logf("[live-sync] corrected target to %d ms (residual=%+.1f ms)\n", newDst, res.AcousticErr)
 					if !ctrl.IsLowLatencyHwMode() {
 						saveCalibratedDelay(newDst)
