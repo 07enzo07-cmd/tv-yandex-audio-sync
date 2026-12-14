@@ -66,7 +66,7 @@ DEFAULT_CONF_PATH = "/var/lib/webosbrew/vox_sync.conf"
 ORIG_TV_DELAY_FILE = "/tmp/vox_orig_tv_delay"
 
 PRIMARY_IP_TOS = 0xB8    # DSCP EF -> WMM AC_VO (TID 6, skips TCP downloads)
-SECONDARY_IP_TOS = 0x00  # Best Effort -> WMM AC_BE (TID 0, full 802.11 retries, no AC_VO contention)
+SECONDARY_IP_TOS = 0x80  # DSCP CS4 -> WMM AC_VI (TID 4, skips AC_BE TCP queue under co-channel interference; safe with ampdu_enable=0)
 
 try:
     import audioop
@@ -748,7 +748,7 @@ class VoxAudioSender:
             except Exception:
                 pass
             try:
-                self.sock_be.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)  # Best Effort (AC_BE)
+                self.sock_be.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)  # DSCP CS4 (AC_VI)
             except Exception:
                 pass
             self.sock_be.setblocking(False)
