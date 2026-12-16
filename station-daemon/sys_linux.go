@@ -14,9 +14,14 @@ func setPdeathsig(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 }
 
-func prioritizePlayback(pid int) error {
-	// Favor PCM writes over FFT and logging without using real-time scheduling.
+func prioritizeDaemon(pid int) error {
+	// Keep UDP receiver + playback loop ahead of nice-0 background system daemons.
 	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -5)
+}
+
+func prioritizePlayback(pid int) error {
+	// Keep aplay slightly ahead of station-rx's background FFT goroutine without RT scheduling.
+	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -8)
 }
 
 // ensureLowLatAsoundMount reversibly bind-mounts /data/audiosync/asound.lowlat.conf (dmix 1920/480)

@@ -461,14 +461,30 @@ const (
 )
 
 func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
-	headroomMs := 180.0
-	if hw {
-		headroomMs = 35
-	}
+	headroomMs := 35.0
 	if recovering {
 		headroomMs = 15
 	}
 	return int64((targetMs + headroomMs) * 192)
+}
+
+// trimQueueAfterXrun drops stale queued frames down to targetQMs+5 ms right after
+// an ALSA underrun so aplay recovery never turns into a multi-second audio lag.
+func trimQueueAfterXrun(queue chan queuedFrame, queuedBytes *int64, droppedPkts *uint64, current queuedFrame, pipeBytes int64, targetQMs float64) (queuedFrame, int) {
+	maxAfterTrim := int64((targetQMs + 5.0) * 192.0)
+	trimmed := 0
+	for atomic.LoadInt64(queuedBytes)+pipeBytes > maxAfterTrim {
+		select {
+		case next := <-queue:
+			atomic.AddInt64(queuedBytes, -int64(len(next.pcm)))
+			atomic.AddUint64(droppedPkts, 1)
+			current = next
+			trimmed++
+		default:
+			return current, trimmed
+		}
+	}
+	return current, trimmed
 }
 
 // Agree across independent microphone windows before updating the target.
@@ -546,6 +562,9 @@ func main() {
 	if err == nil {
 		setLogOutput(rotLog)
 		defer rotLog.Close()
+	}
+	if err := prioritizeDaemon(os.Getpid()); err != nil {
+		logf("[daemon-priority] %v\n", err)
 	}
 	ensureLowLatAsoundMount()
 
@@ -1268,7 +1287,20 @@ func main() {
 				wait = steadyWait
 				atomic.AddInt64(&queuedBytes, -int64(len(f.pcm)))
 				targetQMs = ctrl.TargetQueueMs()
-				curQMs := float64(atomic.LoadInt64(&queuedBytes)+int64(player.PipeQueuedBytes())) / 192.0
+				xruns := player.AlsaXruns()
+				xrunOccurred := xruns != lastXruns
+				lastXruns = xruns
+				pipeBytes := int64(player.PipeQueuedBytes())
+				if xrunOccurred {
+					var trimmed int
+					f, trimmed = trimQueueAfterXrun(queue, &queuedBytes, &droppedPkts, f, pipeBytes, targetQMs)
+					if trimmed > 0 {
+						curAfter := float64(atomic.LoadInt64(&queuedBytes)+pipeBytes) / 192.0
+						emaQMs = curAfter
+						logf("[xrun-trim] dropped=%d q_ms=%.1f target=%.1f\n", trimmed, curAfter, targetQMs)
+					}
+				}
+				curQMs := float64(atomic.LoadInt64(&queuedBytes)+pipeBytes) / 192.0
 				emaQMs = 0.04*curQMs + 0.96*emaQMs
 
 				errQMs := emaQMs - targetQMs
@@ -1306,14 +1338,12 @@ func main() {
 					out = softVol.ScalePCM(out, softVolBuf, int(atomic.LoadInt64(&atomicStationVolPct)))
 				}
 
-				xruns := player.AlsaXruns()
 				switch {
-				case xruns != lastXruns:
+				case xrunOccurred:
 					out = bridgePCM(out, bridgeBuf, [2]int32{})
 				case discontinuity:
 					out = bridgePCM(out, bridgeBuf, previous)
 				}
-				lastXruns = xruns
 				previous, previousSeq = lastStereoFrame(out), f.seq
 				hasPrevious, previousGap = true, f.isPLC
 

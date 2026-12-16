@@ -441,8 +441,36 @@ func TestBurstRecoveryLimitsQueueWithoutChangingNormalHeadroom(t *testing.T) {
 	if got := playbackQueueLimit(25, false, true); got != 40*192 {
 		t.Fatalf("unexpected burst recovery cap: %d", got)
 	}
-	if got := playbackQueueLimit(25, false, false); got != 205*192 {
+	if got := playbackQueueLimit(25, false, false); got != 60*192 {
 		t.Fatalf("unexpected normal playback cap: %d", got)
+	}
+}
+
+func TestTrimQueueAfterXrunDiscardsStaleBacklog(t *testing.T) {
+	queue := make(chan queuedFrame, 32)
+	var queuedBytes int64
+	var droppedPkts uint64
+	pcm5ms := make([]byte, 960)
+
+	// Simulate 130 ms (26 frames of 5 ms) backed up after an ALSA xrun.
+	first := queuedFrame{seq: 1, pcm: pcm5ms, frameMs: 5}
+	for seq := uint32(2); seq <= 26; seq++ {
+		queue <- queuedFrame{seq: seq, pcm: pcm5ms, frameMs: 5}
+		queuedBytes += int64(len(pcm5ms))
+	}
+
+	got, trimmed := trimQueueAfterXrun(queue, &queuedBytes, &droppedPkts, first, 0, 15.0)
+	if trimmed != 21 {
+		t.Fatalf("expected 21 trimmed frames to reach target+5ms (20ms), got %d", trimmed)
+	}
+	if droppedPkts != 21 {
+		t.Fatalf("expected droppedPkts=21, got %d", droppedPkts)
+	}
+	if got.seq != 22 {
+		t.Fatalf("expected freshest trimmed frame seq=22, got %d", got.seq)
+	}
+	if queuedBytes != 4*960 {
+		t.Fatalf("expected 4 frames (20 ms) remaining in queue, got %d bytes", queuedBytes)
 	}
 }
 
