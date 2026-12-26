@@ -269,6 +269,20 @@ class TestVoxAudioSenderV3(unittest.TestCase):
             self.assertTrue(VoxAudioSender.trim_log_fd_if_needed(tf.fileno(), max_bytes=1024))
             self.assertEqual(os.fstat(tf.fileno()).st_size, 0)
 
+    def test_station_ip_from_config_and_cli_override(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write("station_ip = 192.168.68.105\nstation_port = 12346\n")
+            conf_path = tf.name
+        try:
+            s_cfg = VoxAudioSender(conf_path=conf_path)
+            self.assertEqual(s_cfg.station_ip, "192.168.68.105")
+            self.assertEqual(s_cfg.station_port, 12346)
+            s_cli = VoxAudioSender(station_ip="10.0.0.5", station_port=12345, conf_path=conf_path)
+            self.assertEqual(s_cli.station_ip, "10.0.0.5")
+            self.assertEqual(s_cli.station_port, 12345)
+        finally:
+            os.unlink(conf_path)
+
 
 if __name__ == "__main__":
     unittest.main()

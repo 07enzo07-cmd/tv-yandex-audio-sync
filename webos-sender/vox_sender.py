@@ -119,6 +119,10 @@ def load_config(path=DEFAULT_CONF_PATH):
                     cfg[k] = float(v)
                 elif k in ("tv_delay_enabled", "dual_tid"):
                     cfg[k] = v.lower() in ("1", "true", "yes")
+                elif k == "station_ip" and v:
+                    cfg[k] = v
+                elif k == "station_port":
+                    cfg[k] = int(v)
     except Exception:
         pass
     return cfg
@@ -252,19 +256,19 @@ class TvDelayActuator:
 
 
 class VoxAudioSender:
-    def __init__(self, station_ip=DEFAULT_STATION_IP, station_port=DEFAULT_STATION_PORT,
+    def __init__(self, station_ip=None, station_port=None,
                  backend="alsa", device=DEFAULT_ALSA_DEVICE, sample_rate=48000,
                  silence_rms=DEFAULT_SILENCE_RMS, wake_rms=DEFAULT_WAKE_RMS,
                  silence_timeout=DEFAULT_SILENCE_TIMEOUT, conf_path=DEFAULT_CONF_PATH):
-        self.station_ip = station_ip
-        self.station_port = station_port
+        self.cfg = load_config(conf_path)
+        self.station_ip = station_ip or self.cfg.get("station_ip") or DEFAULT_STATION_IP
+        self.station_port = station_port if station_port is not None else self.cfg.get("station_port", DEFAULT_STATION_PORT)
         self.backend = backend.lower()
         self.device = device or DEFAULT_ALSA_DEVICE
         self.sample_rate = sample_rate
         self.silence_rms = silence_rms
         self.wake_rms = wake_rms
         self.silence_timeout = silence_timeout
-        self.cfg = load_config(conf_path)
 
         self.running = False
         self.tv_active = True
@@ -961,8 +965,8 @@ class VoxAudioSender:
 
 def main():
     parser = argparse.ArgumentParser(description="webOS to Yandex Station Audio Sender v3.0 (SYN3)")
-    parser.add_argument("--ip", default=DEFAULT_STATION_IP)
-    parser.add_argument("--port", type=int, default=DEFAULT_STATION_PORT)
+    parser.add_argument("--ip", default=None)
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--backend", default="alsa", choices=["alsa", "pulse"])
     parser.add_argument("--device", default=DEFAULT_ALSA_DEVICE)
     parser.add_argument("--duration", type=float, default=None)
