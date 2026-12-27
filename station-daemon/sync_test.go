@@ -515,6 +515,39 @@ func TestAcquireRetryTrackerRetriesAfterQuietIntroAndStopsAfterLock(t *testing.T
 	}
 }
 
+func TestDmixAplayBufferFramesAndXrunStormDetector(t *testing.T) {
+	if got := dmixAplayBufferFrames(55); got != 1440 {
+		t.Fatalf("expected 1440 frames for bare TV speakers (55ms), got %d", got)
+	}
+	if got := dmixAplayBufferFrames(135); got != 1920 {
+		t.Fatalf("expected 1920 frames for optical soundbar (135ms), got %d", got)
+	}
+
+	var det xrunStormDetector
+	t0 := time.Unix(1700000000, 0)
+	// Isolated xruns >1.5s apart must not trigger restart
+	if det.Record(t0, 1) || det.Record(t0.Add(2*time.Second), 1) || det.Record(t0.Add(4*time.Second), 1) {
+		t.Fatal("isolated xruns must not trigger xrun-storm restart")
+	}
+	// 3 xruns within 1.5s must trigger restart immediately
+	if det.Record(t0.Add(10*time.Second), 1) {
+		t.Fatal("1st xrun must not trigger")
+	}
+	if det.Record(t0.Add(10500*time.Millisecond), 1) {
+		t.Fatal("2nd xrun must not trigger")
+	}
+	if !det.Record(t0.Add(11*time.Second), 1) {
+		t.Fatal("3rd xrun within 1.5s must trigger xrun-storm restart")
+	}
+	// Cooldown (5s) prevents restart thrashing
+	if det.Record(t0.Add(12*time.Second), 3) {
+		t.Fatal("must respect 5s cooldown after restart")
+	}
+	if !det.Record(t0.Add(16500*time.Millisecond), 3) {
+		t.Fatal("should allow restart again after 5s cooldown")
+	}
+}
+
 func TestCleanTvLockNeedsAgreementAcrossWindows(t *testing.T) {
 	weak := AcousticResult{TvLagMs: 134.9, TvPsr: 4.19, Contrast: 1.13, RefRms: .17}
 	good := AcousticResult{Valid: true, TvLagMs: 135.4, TvPsr: 5.56, Contrast: 1.16, RefRms: .16}

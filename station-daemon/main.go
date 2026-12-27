@@ -86,12 +86,19 @@ type Player struct {
 	exitedCh   chan error
 }
 
+func dmixAplayBufferFrames(targetDelayMs int) int {
+	if targetDelayMs >= 80 {
+		return 1920 // 40 ms (4x480), matches dmix_spk slave ring 1:1 when headroom allows
+	}
+	return 1440 // 30 ms (3x480) for ultra-low-latency bare TV speakers
+}
+
 // StartWithFallback launches aplay in direct hw:0,0 low-latency mode when wantHw is true.
 // If hw:0,0 is busy (e.g. Alice is speaking) or exits during startup, it automatically
 // falls back to 'default' (dmix 1920/480) and returns actualHw=false.
-func (p *Player) StartWithFallback(wantHw bool) (actualHw bool, err error) {
+func (p *Player) StartWithFallback(wantHw bool, targetDelayMs int) (actualHw bool, err error) {
 	if wantHw {
-		if err := p.startDevice(true); err == nil {
+		if err := p.startDevice(true, targetDelayMs); err == nil {
 			p.mu.Lock()
 			ch := p.exitedCh
 			p.mu.Unlock()
@@ -106,11 +113,11 @@ func (p *Player) StartWithFallback(wantHw bool) (actualHw bool, err error) {
 			logf("[station-rx] hw:0,0 start error (%v) -> falling back to default (dmix 1920/480)\n", err)
 		}
 	}
-	err = p.startDevice(false)
+	err = p.startDevice(false, targetDelayMs)
 	return false, err
 }
 
-func (p *Player) startDevice(hwMode bool) error {
+func (p *Player) startDevice(hwMode bool, targetDelayMs int) error {
 	p.Stop()
 
 	p.mu.Lock()
@@ -132,9 +139,10 @@ func (p *Player) startDevice(hwMode bool) error {
 		}
 	} else {
 		// Route through 'default' (softvol -> dmix_spk_plug -> dmix_spk 1920/480) to preserve amixer Master and Alice
+		bufFrames := dmixAplayBufferFrames(targetDelayMs)
 		args = []string{
 			"-D", "default",
-			"--buffer-size=1440",
+			fmt.Sprintf("--buffer-size=%d", bufFrames),
 			"--period-size=480",
 			"-R", "20000",
 			"-t", "raw",
@@ -464,9 +472,47 @@ const (
 	secondAcquireRetryWait  = 12 * time.Second
 	acquireRetryMinTvVol    = 3
 	acquireRetryMinRefRms   = 0.05
-	acquireRetryLoudRefRms  = 0.08
-	acquireRetrySecondRms   = 0.10
+	acquireRetryLoudRefRms = 0.08
+	acquireRetrySecondRms  = 0.10
+
+	xrunStormThreshold = 3
+	xrunStormWindow    = 1500 * time.Millisecond
+	xrunStormCooldown  = 5 * time.Second
 )
+
+// xrunStormDetector detects ALSA dmix underrun death spirals (>=3 xruns in 1.5s)
+// where aplay repeatedly toggles sy6045s SPK OFF/ON instead of recovering cleanly.
+type xrunStormDetector struct {
+	events        []time.Time
+	lastRestartAt time.Time
+}
+
+func (d *xrunStormDetector) Reset() {
+	d.events = d.events[:0]
+}
+
+func (d *xrunStormDetector) Record(now time.Time, delta int) bool {
+	if delta <= 0 {
+		return false
+	}
+	cutoff := now.Add(-xrunStormWindow)
+	kept := d.events[:0]
+	for _, ts := range d.events {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	d.events = kept
+	for i := 0; i < delta && len(d.events) < xrunStormThreshold; i++ {
+		d.events = append(d.events, now)
+	}
+	if len(d.events) >= xrunStormThreshold && (d.lastRestartAt.IsZero() || now.Sub(d.lastRestartAt) >= xrunStormCooldown) {
+		d.lastRestartAt = now
+		d.events = d.events[:0]
+		return true
+	}
+	return false
+}
 
 // acquireRetryTracker schedules at most two automatic silent re-acquires when
 // startup ACQUIRE failed (e.g. quiet song intro, startup silence, or low TV volume)
@@ -1242,6 +1288,7 @@ func main() {
 	softVolBuf := make([]byte, 4096)
 	bassDSP := NewBassEnhancer()
 	var softVol SoftVolume
+	var xrunStorm xrunStormDetector
 
 	for {
 		// Wait while idle, muted, or in silent ACQUIRE
@@ -1290,7 +1337,7 @@ func main() {
 
 		controllerHw := ctrl.IsLowLatencyHwMode()
 		wantHw := controllerHw && isExclusiveHwAllowed()
-		actualHw, err := player.StartWithFallback(wantHw)
+		actualHw, err := player.StartWithFallback(wantHw, ctrl.TargetDelayMs())
 		if err != nil {
 			logf("[station-rx] aplay start failed: %v\n", err)
 			time.Sleep(50 * time.Millisecond)
@@ -1340,6 +1387,7 @@ func main() {
 		var previousSeq uint32
 		var hasPrevious, previousGap bool
 		lastXruns := player.AlsaXruns()
+		xrunStorm.Reset()
 		bridgeBuf := make([]byte, 4096)
 
 		for player.IsRunning() {
@@ -1379,8 +1427,15 @@ func main() {
 				atomic.AddInt64(&queuedBytes, -int64(len(f.pcm)))
 				targetQMs = ctrl.TargetQueueMs()
 				xruns := player.AlsaXruns()
-				xrunOccurred := xruns != lastXruns
+				xrunDelta := int(xruns - lastXruns)
+				xrunOccurred := xrunDelta > 0
 				lastXruns = xruns
+				if xrunOccurred && xrunStorm.Record(time.Now(), xrunDelta) {
+					logf("[xrun-storm] >=%d underruns within %.1fs -> cleanly restarting aplay\n",
+						xrunStormThreshold, xrunStormWindow.Seconds())
+					player.Stop()
+					break
+				}
 				pipeBytes := int64(player.PipeQueuedBytes())
 				if xrunOccurred {
 					var trimmed int
