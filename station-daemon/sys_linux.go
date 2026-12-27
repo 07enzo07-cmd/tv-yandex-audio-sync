@@ -15,13 +15,13 @@ func setPdeathsig(cmd *exec.Cmd) {
 }
 
 func prioritizeDaemon(pid int) error {
-	// Keep UDP receiver + playback loop ahead of nice-0 background system daemons.
-	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -5)
+	// Keep UDP receiver + playback loop strongly ahead of nice-0 background daemons (maind/quasar-bridge).
+	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -12)
 }
 
 func prioritizePlayback(pid int) error {
-	// Keep aplay slightly ahead of station-rx's background FFT goroutine without RT scheduling.
-	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -8)
+	// Keep aplay ahead of both system daemons and station-rx's background FFT without RT scheduling.
+	return syscall.Setpriority(syscall.PRIO_PROCESS, pid, -18)
 }
 
 // ensureLowLatAsoundMount reversibly bind-mounts /data/audiosync/asound.lowlat.conf (dmix 1920/480)

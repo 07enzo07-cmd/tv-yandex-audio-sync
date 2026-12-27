@@ -657,6 +657,15 @@ func (c *SyncController) UpdateClockDriftPI(qErrMs float64, dtSec float64, syn3 
 	return ppm
 }
 
+// ResetDriftPI clears accumulated drift integrator state when starting a fresh aplay
+// instance so a restarted player never inherits a wound-up rate offset from an xrun.
+func (c *SyncController) ResetDriftPI() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.driftIntegral = 0
+	c.driftPpm = 0
+}
+
 // Snapshot returns an atomic, consistent view of telemetry without zeroing conf while keeping stale err.
 func (c *SyncController) Snapshot(curQMs float64, now time.Time) TelemetrySnapshot {
 	c.mu.Lock()

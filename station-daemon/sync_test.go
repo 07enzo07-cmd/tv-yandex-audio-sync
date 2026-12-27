@@ -546,6 +546,16 @@ func TestDmixAplayBufferFramesAndXrunStormDetector(t *testing.T) {
 	if !det.Record(t0.Add(16500*time.Millisecond), 3) {
 		t.Fatal("should allow restart again after 5s cooldown")
 	}
+
+	ctrl := NewSyncController(140, true, false)
+	ctrl.UpdateClockDriftPI(-25, 1.0, true)
+	if ctrl.Snapshot(55, t0).DriftPpm == 0 {
+		t.Fatal("expected non-zero drift before ResetDriftPI")
+	}
+	ctrl.ResetDriftPI()
+	if got := ctrl.Snapshot(80, t0).DriftPpm; got != 0 {
+		t.Fatalf("expected 0 drift after ResetDriftPI, got %.1f", got)
+	}
 }
 
 func TestCleanTvLockNeedsAgreementAcrossWindows(t *testing.T) {

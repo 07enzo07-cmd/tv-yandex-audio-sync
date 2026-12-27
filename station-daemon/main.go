@@ -140,11 +140,15 @@ func (p *Player) startDevice(hwMode bool, targetDelayMs int) error {
 	} else {
 		// Route through 'default' (softvol -> dmix_spk_plug -> dmix_spk 1920/480) to preserve amixer Master and Alice
 		bufFrames := dmixAplayBufferFrames(targetDelayMs)
+		startThreshUs := "20000"
+		if bufFrames >= 1920 {
+			startThreshUs = "30000" // 3 full 10 ms periods pre-filled before trigger
+		}
 		args = []string{
 			"-D", "default",
 			fmt.Sprintf("--buffer-size=%d", bufFrames),
 			"--period-size=480",
-			"-R", "20000",
+			"-R", startThreshUs,
 			"-t", "raw",
 			"-f", "S16_LE",
 			"-r", "48000",
@@ -1364,6 +1368,7 @@ func main() {
 		initVolPct := int(atomic.LoadInt64(&atomicStationVolPct))
 		bassDSP.ResetForVolume(math.Float64frombits(bassBoostBits.Load()), initVolPct)
 		softVol.Reset(initVolPct)
+		ctrl.ResetDriftPI()
 		ctrl.MarkJoined()
 		logf("[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms\n",
 			actualHw, ctrl.State(), ctrl.TargetDelayMs(), ctrl.TargetQueueMs())
@@ -1373,6 +1378,7 @@ func main() {
 		trackQueueBits.Store(math.Float64bits(windowQueueMs))
 		lastPiTime := time.Now()
 		fadeInMsLeft := 40.0 // 40 ms linear fade-in on JOIN
+		startupFrames := 0
 		steadyWait := 25 * time.Millisecond
 		if syn3Stream.Load() {
 			steadyWait = 20 * time.Millisecond
@@ -1437,6 +1443,18 @@ func main() {
 					break
 				}
 				pipeBytes := int64(player.PipeQueuedBytes())
+				startupFrames++
+				// After aplay finishes opening ALSA (~30-40ms), trim any startup arrival overshoot
+				// right back to targetQMs once so restarts never cause a 2-3s +20ms echo.
+				if startupFrames == 8 {
+					var trimmed int
+					f, trimmed = trimQueueAfterXrun(queue, &queuedBytes, &droppedPkts, f, pipeBytes, targetQMs)
+					if trimmed > 0 {
+						curAfter := float64(atomic.LoadInt64(&queuedBytes)+pipeBytes) / 192.0
+						emaQMs = curAfter
+						logf("[join-trim] dropped=%d q_ms=%.1f target=%.1f\n", trimmed, curAfter, targetQMs)
+					}
+				}
 				if xrunOccurred {
 					var trimmed int
 					f, trimmed = trimQueueAfterXrun(queue, &queuedBytes, &droppedPkts, f, pipeBytes, targetQMs)
