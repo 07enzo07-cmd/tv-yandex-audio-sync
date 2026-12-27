@@ -11,6 +11,7 @@ Production Daemon with:
 """
 
 import argparse
+import ctypes
 import gc
 import json
 import os
@@ -100,6 +101,7 @@ def load_config(path=DEFAULT_CONF_PATH):
         "vol_gamma": 1.0,
         "tv_delay_enabled": False,
         "tv_delay_max_ms": 50,
+        "tv_optical_spk_delay_ms": 0,
         "dual_tid": True,
     }
     if not path or not os.path.exists(path):
@@ -113,7 +115,7 @@ def load_config(path=DEFAULT_CONF_PATH):
                 k, v = [p.strip() for p in line.split("=", 1)]
                 if k == "vol_slope":
                     cfg[k] = float(v)
-                elif k in ("vol_cap", "tv_delay_max_ms"):
+                elif k in ("vol_cap", "tv_delay_max_ms", "tv_optical_spk_delay_ms"):
                     cfg[k] = int(v)
                 elif k == "vol_gamma":
                     cfg[k] = float(v)
@@ -255,6 +257,81 @@ class TvDelayActuator:
                 pass
 
 
+class AlsaSpkDelayController:
+    """Applies hardware post-tap Realtek ADSP speaker delay ('Delay InputOutput' on hw:0)
+    so built-in TV speakers align to 0 ms with an Optical soundbar in tv_external_speaker mode."""
+
+    def __init__(self, optical_delay_ms=0, writer=None):
+        self.optical_delay_ms = max(0, min(250, int(optical_delay_ms)))
+        self._writer = writer or self._default_write_hw_delay
+        self._lock = threading.Lock()
+        self._lib = None
+        self._lib_failed = False
+        self.last_applied_ms = None
+
+    def _default_write_hw_delay(self, delay_ms):
+        if self._lib_failed:
+            return False
+        try:
+            if self._lib is None:
+                lib = ctypes.CDLL("libasound.so.2")
+                lib.snd_ctl_elem_id_sizeof.restype = ctypes.c_size_t
+                lib.snd_ctl_elem_value_sizeof.restype = ctypes.c_size_t
+                lib.snd_hctl_find_elem.restype = ctypes.c_void_p
+                self._lib = lib
+            lib = self._lib
+            hctl = ctypes.c_void_p()
+            if lib.snd_hctl_open(ctypes.byref(hctl), b"hw:0", 0) != 0:
+                return False
+            try:
+                if lib.snd_hctl_load(hctl) != 0:
+                    return False
+                eid = ctypes.create_string_buffer(lib.snd_ctl_elem_id_sizeof())
+                lib.snd_ctl_elem_id_set_interface(eid, 2)  # SND_CTL_ELEM_IFACE_MIXER
+                lib.snd_ctl_elem_id_set_name(eid, b"Delay InputOutput")
+                elem = lib.snd_hctl_find_elem(hctl, eid)
+                if not elem:
+                    return False
+                ev = ctypes.create_string_buffer(lib.snd_ctl_elem_value_sizeof())
+                lib.snd_ctl_elem_value_set_id(ev, eid)
+                if lib.snd_hctl_elem_read(elem, ev) != 0:
+                    return False
+                # [input_type=1, input_port_num=1, input_delay=0, output_type=1 (SPK), output_delay=ms]
+                for idx, val in enumerate((1, 1, 0, 1, int(delay_ms))):
+                    lib.snd_ctl_elem_value_set_integer(ev, idx, ctypes.c_long(val))
+                return lib.snd_hctl_elem_write(elem, ev) == 0
+            finally:
+                lib.snd_hctl_close(hctl)
+        except OSError:
+            self._lib_failed = True
+            return False
+        except Exception:
+            return False
+
+    def target_for_output(self, sound_output):
+        if self.optical_delay_ms <= 0:
+            return 0
+        return self.optical_delay_ms if sound_output == "tv_external_speaker" else 0
+
+    def sync_for_output(self, sound_output, force=False):
+        if self.optical_delay_ms <= 0:
+            return False
+        target = self.target_for_output(sound_output)
+        with self._lock:
+            if not force and self.last_applied_ms == target:
+                return False
+            ok = bool(self._writer(target))
+            if ok:
+                changed = (self.last_applied_ms != target)
+                self.last_applied_ms = target
+                if changed or force:
+                    print(
+                        f"[*] Hardware TV speaker DSP delay -> {target} ms (soundOutput={sound_output or '-'})",
+                        flush=True,
+                    )
+            return ok
+
+
 class VoxAudioSender:
     def __init__(self, station_ip=None, station_port=None,
                  backend="alsa", device=DEFAULT_ALSA_DEVICE, sample_rate=48000,
@@ -297,6 +374,9 @@ class VoxAudioSender:
         self.tv_actuator = TvDelayActuator(
             enabled=self.cfg.get("tv_delay_enabled", False),
             max_ms=self.cfg.get("tv_delay_max_ms", 50),
+        )
+        self.spk_delay_ctrl = AlsaSpkDelayController(
+            optical_delay_ms=self.cfg.get("tv_optical_spk_delay_ms", 0),
         )
 
         # Stats
@@ -349,12 +429,22 @@ class VoxAudioSender:
                     f"[+] Foreground app changed: {prev_app} -> {app_id} (low_latency={low_lat}) -> session_reset",
                     flush=True,
                 )
+                if self.sound_output == "tv_external_speaker" and self.spk_delay_ctrl.optical_delay_ms > 0:
+                    self._schedule_spk_delay_sync(0.4)
             else:
                 print(
                     f"[*] Initial foreground app: {app_id} (low_latency={low_lat})",
                     flush=True,
                 )
         return changed
+
+    def _schedule_spk_delay_sync(self, delay_sec=0.4):
+        def _apply():
+            if self.running:
+                self.spk_delay_ctrl.sync_for_output(self.sound_output, force=True)
+        t = threading.Timer(delay_sec, _apply)
+        t.daemon = True
+        t.start()
 
     def build_syn3_packet(self, seq, sample_index, capture_ts_ms, pcm_chunk,
                           force_muted=None, session_reset=False, low_latency=None):
@@ -551,6 +641,8 @@ class VoxAudioSender:
         print(f"[*] TV power state: {state} (audio_allowed={self.tv_active})", flush=True)
         if was_active and not self.tv_active:
             self.tv_actuator.restore()
+        elif not was_active and self.tv_active and self.spk_delay_ctrl.optical_delay_ms > 0:
+            self._schedule_spk_delay_sync(0.6)
 
     def _start_power_listener(self):
         def listener():
@@ -624,6 +716,10 @@ class VoxAudioSender:
         if prev_output is not None and output != prev_output and not bluetooth:
             self.pending_session_reset = True
             print(f"[+] Sound output changed: {prev_output} -> {output} -> session_reset", flush=True)
+        if self.spk_delay_ctrl.optical_delay_ms > 0:
+            self.spk_delay_ctrl.sync_for_output(output, force=(prev_output != output))
+            if output == "tv_external_speaker" and prev_output is not None and prev_output != output:
+                self._schedule_spk_delay_sync(0.5)
         return True
 
     def _start_sound_output_listener(self):
@@ -796,6 +892,21 @@ class VoxAudioSender:
         except Exception:
             pass
 
+        # Initial synchronous soundOutput query (so hardware speaker DSP delay applies before first ACQUIRE)
+        try:
+            so_res = subprocess.run(
+                [
+                    "/usr/bin/luna-send", "-n", "1",
+                    "luna://com.webos.settingsservice/getSystemSettings",
+                    '{"category":"sound","keys":["soundOutput"]}',
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.0
+            )
+            if so_res.stdout:
+                self.handle_sound_output(json.loads(so_res.stdout.strip()))
+        except Exception:
+            pass
+
         self._start_volume_listener()
         self._start_power_listener()
         self._start_foreground_app_listener()
@@ -873,6 +984,8 @@ class VoxAudioSender:
                             if not is_transmitting:
                                 is_transmitting = True
                                 need_session_reset = True
+                                if self.sound_output == "tv_external_speaker" and self.spk_delay_ctrl.optical_delay_ms > 0:
+                                    self.spk_delay_ctrl.sync_for_output(self.sound_output, force=True)
                                 print(f"[+] Audio activity resumed (RMS={rms}). SYN3 streaming active.", flush=True)
 
                             cap_ts_ms = int(now * 1000) & 0xFFFFFFFF

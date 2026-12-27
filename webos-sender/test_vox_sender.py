@@ -19,6 +19,7 @@ from vox_sender import (
     TVAP_STATUS_CLAMPED,
     TVAP_STATUS_OK,
     TVAP_STATUS_UNSUPPORTED,
+    AlsaSpkDelayController,
     TvDelayActuator,
     VoxAudioSender,
     calc_rms,
@@ -294,6 +295,24 @@ class TestVoxAudioSenderV3(unittest.TestCase):
             "returnValue": True, "settings": {"soundOutput": "tv_external_speaker"},
         }))
         self.assertTrue(self.sender.pending_session_reset)
+
+    def test_optical_spk_delay_controller_applies_and_resets(self):
+        writes = []
+        ctrl = AlsaSpkDelayController(optical_delay_ms=74, writer=lambda ms: (writes.append(ms) or True))
+        sender = VoxAudioSender(conf_path="/nonexistent")
+        sender.spk_delay_ctrl = ctrl
+
+        # TV Speakers + Optical -> applies 74 ms hardware DSP delay to TV speakers
+        sender.handle_sound_output({"returnValue": True, "settings": {"soundOutput": "tv_external_speaker"}})
+        self.assertEqual(writes, [74])
+        # Switching back to bare TV speakers -> restores 0 ms
+        sender.handle_sound_output({"returnValue": True, "settings": {"soundOutput": "tv_speaker"}})
+        self.assertEqual(writes, [74, 0])
+        # Disabled controller (0 ms) -> never touches hardware
+        writes_off = []
+        ctrl_off = AlsaSpkDelayController(optical_delay_ms=0, writer=lambda ms: (writes_off.append(ms) or True))
+        self.assertFalse(ctrl_off.sync_for_output("tv_external_speaker", force=True))
+        self.assertEqual(writes_off, [])
 
 
 if __name__ == "__main__":
