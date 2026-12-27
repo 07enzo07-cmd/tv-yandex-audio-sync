@@ -474,6 +474,47 @@ func TestTrimQueueAfterXrunDiscardsStaleBacklog(t *testing.T) {
 	}
 }
 
+func TestAcquireRetryTrackerRetriesAfterQuietIntroAndStopsAfterLock(t *testing.T) {
+	var tr acquireRetryTracker
+	t0 := time.Unix(1700000000, 0)
+
+	// Failed initial ACQUIRE on quiet Spotify intro (rms=0.025, TV=5).
+	tr.OnNewSession()
+	tr.OnAcquireComplete(false, t0, 5, 0.025)
+
+	// Too soon (< 4s) -> no retry.
+	if _, ok := tr.ShouldRetry(t0.Add(2*time.Second), 8, 0.28); ok {
+		t.Fatal("must respect initial cooldown before retrying")
+	}
+	// After 5s, music is loud (0.28) -> triggers retry #1.
+	if reason, ok := tr.ShouldRetry(t0.Add(5*time.Second), 8, 0.28); !ok || reason != "audio_louder" {
+		t.Fatalf("expected audio_louder retry, got ok=%t reason=%q", ok, reason)
+	}
+	// Retry #1 locks cleanly -> never retries again.
+	tr.OnAcquireComplete(true, t0.Add(7*time.Second), 8, 0.28)
+	if _, ok := tr.ShouldRetry(t0.Add(30*time.Second), 12, 0.40); ok {
+		t.Fatal("must never retry once clean lock succeeded")
+	}
+
+	// New session where both retries fail -> stops cleanly after maxAcquireRetries=2.
+	tr.OnNewSession()
+	tr.OnAcquireComplete(false, t0, 4, 0.02)
+	if _, ok := tr.ShouldRetry(t0.Add(5*time.Second), 6, 0.06); !ok {
+		t.Fatal("expected retry #1 when volume raised +2")
+	}
+	tr.OnAcquireComplete(false, t0.Add(7*time.Second), 6, 0.05)
+	if _, ok := tr.ShouldRetry(t0.Add(15*time.Second), 8, 0.15); ok {
+		t.Fatal("must respect 12s cooldown before retry #2")
+	}
+	if _, ok := tr.ShouldRetry(t0.Add(20*time.Second), 8, 0.15); !ok {
+		t.Fatal("expected retry #2 when conditions improved")
+	}
+	tr.OnAcquireComplete(false, t0.Add(22*time.Second), 8, 0.15)
+	if _, ok := tr.ShouldRetry(t0.Add(60*time.Second), 12, 0.40); ok {
+		t.Fatal("must stop retrying after 2 attempts to avoid mute loops")
+	}
+}
+
 func TestCleanTvLockNeedsAgreementAcrossWindows(t *testing.T) {
 	weak := AcousticResult{TvLagMs: 134.9, TvPsr: 4.19, Contrast: 1.13, RefRms: .17}
 	good := AcousticResult{Valid: true, TvLagMs: 135.4, TvPsr: 5.56, Contrast: 1.16, RefRms: .16}

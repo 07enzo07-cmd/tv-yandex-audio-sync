@@ -283,6 +283,18 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         finally:
             os.unlink(conf_path)
 
+    def test_sound_output_change_triggers_session_reset(self):
+        # Initial soundOutput discovery must not force an extra session reset
+        self.assertTrue(self.sender.handle_sound_output({
+            "returnValue": True, "settings": {"soundOutput": "tv_speaker"},
+        }))
+        self.assertFalse(self.sender.pending_session_reset)
+        # Switching to TV Speakers + Optical changes latency (~53 -> ~135 ms) -> must trigger reset
+        self.assertTrue(self.sender.handle_sound_output({
+            "returnValue": True, "settings": {"soundOutput": "tv_external_speaker"},
+        }))
+        self.assertTrue(self.sender.pending_session_reset)
+
 
 if __name__ == "__main__":
     unittest.main()

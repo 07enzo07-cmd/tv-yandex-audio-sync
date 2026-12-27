@@ -2,6 +2,15 @@
 
 Новые записи добавляются сверху. [Текущее состояние проекта](docs/PROJECT_STATUS.md) содержит подробности стенда, а [гид от 21 ноября](docs/HANDOFF_2026-11-21.md) сохраняет результаты того сеанса.
 
+## 27 декабря 2026
+
+- **Автоповтор тихой калибровки `ACQUIRE` после неудачного старта (`station-daemon`) и сброс сессии при смене аудиовыхода ТВ (`webos-sender`).**
+  - **Причина эха на Spotify:** если трек начинался с тихого интро или на низкой громкости (`rms_ref=0.025`, `TV=5..7`), стартовый `ACQUIRE` завершался с `LOW_PSR` и откатывался к старому кэшу `dst=112 мс` (при фактической задержке Spotify + Sony HT-S400 `131 мс`), после чего Станция уже не перекалибровывалась, даже когда громкость и уровень сигнала вырастали в 10 раз.
+  - **Исправление:**
+    1. В `station-daemon/main.go` добавлен `acquireRetryTracker`: если стартовый `ACQUIRE` не получил `CLEAN_LOCKED`, то после появления нормального звука (`curRefRms >= 0.08`, задержка ≥4 с) или повышения громкости ТВ (`+2` шага) автоматически выполняется до 2 повторных тихих калибровок `acquire_retry` (2-я попытка через ≥12 с только при явном улучшении условий). После успешного `CLEAN_LOCKED` повторные калибровки для сессии полностью отключаются.
+    2. В `webos-sender/vox_sender.py` (`handle_sound_output`) переключение аудиовыхода ТВ (например, `tv_speaker ↔ tv_external_speaker` с саундбаром по оптике) теперь автоматически выставляет `FLAG_SESSION_RESET`.
+  - **Проверка:** тесты Go с `-race` (включая `TestAcquireRetryTrackerRetriesAfterQuietIntroAndStopsAfterLock`), `go vet` (macOS + `linux/arm7`), 15 тестов Python (включая `test_sound_output_change_triggers_session_reset`). Установлены `station-rx` (`SHA-256 17174b0e64782185e98ba78811a4e9d8014275044212ab6b8340aa06c85f37a5`) и `vox_sender.py` (`SHA-256 6663e6ba04c0f94c684782b0f59c633e65f82e74db25693a3cfc2dba1425a4d0`).
+
 ## 26 декабря 2026
 
 - **Поддержка `station_ip` и `station_port` в `vox_sync.conf` (`webos-sender/vox_sender.py`).**

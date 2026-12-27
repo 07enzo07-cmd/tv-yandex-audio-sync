@@ -458,7 +458,75 @@ const (
 	burstRecoveryDuration = 2 * time.Second
 	// Shorter bursts can drain the queue when TV speakers have low latency.
 	burstGapThreshold = 60 * time.Millisecond
+
+	maxAcquireRetries       = 2
+	firstAcquireRetryWait   = 4 * time.Second
+	secondAcquireRetryWait  = 12 * time.Second
+	acquireRetryMinTvVol    = 3
+	acquireRetryMinRefRms   = 0.05
+	acquireRetryLoudRefRms  = 0.08
+	acquireRetrySecondRms   = 0.10
 )
+
+// acquireRetryTracker schedules at most two automatic silent re-acquires when
+// startup ACQUIRE failed (e.g. quiet song intro, startup silence, or low TV volume)
+// and measurable audio or higher volume subsequently appears.
+type acquireRetryTracker struct {
+	locked        bool
+	retriesUsed   int
+	lastEndAt     time.Time
+	lastTvVol     int64
+	lastMaxRefRms float64
+}
+
+func (t *acquireRetryTracker) OnNewSession() {
+	t.locked = false
+	t.retriesUsed = 0
+}
+
+func (t *acquireRetryTracker) OnAcquireComplete(locked bool, now time.Time, tvVol int64, maxRefRms float64) {
+	t.locked = locked
+	t.lastEndAt = now
+	t.lastTvVol = tvVol
+	t.lastMaxRefRms = maxRefRms
+}
+
+func (t *acquireRetryTracker) ShouldRetry(now time.Time, tvVol int64, curRefRms float64) (string, bool) {
+	if t.locked || t.retriesUsed >= maxAcquireRetries || t.lastEndAt.IsZero() {
+		return "", false
+	}
+	if tvVol < acquireRetryMinTvVol || curRefRms < acquireRetryMinRefRms {
+		return "", false
+	}
+	elapsed := now.Sub(t.lastEndAt)
+	volRaised := tvVol >= t.lastTvVol+2
+	if t.retriesUsed == 0 {
+		if elapsed < firstAcquireRetryWait {
+			return "", false
+		}
+		if curRefRms >= acquireRetryLoudRefRms {
+			t.retriesUsed++
+			return "audio_louder", true
+		}
+		if volRaised {
+			t.retriesUsed++
+			return "volume_raised", true
+		}
+		return "", false
+	}
+	if elapsed < secondAcquireRetryWait {
+		return "", false
+	}
+	if volRaised {
+		t.retriesUsed++
+		return "volume_raised", true
+	}
+	if t.lastMaxRefRms < acquireRetryLoudRefRms && curRefRms >= math.Max(acquireRetrySecondRms, t.lastMaxRefRms*1.8) {
+		t.retriesUsed++
+		return "audio_much_louder", true
+	}
+	return "", false
+}
 
 func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
 	headroomMs := 35.0
@@ -772,12 +840,16 @@ func main() {
 		var lastHandledBurst int64
 		var lastTrackLogAt time.Time
 		var lastTrackStatus string
+		var retryTracker acquireRetryTracker
 		for {
 			select {
 			case reason := <-acquireTrigger:
 				if atomic.LoadInt64(&atomicIsMuted) != 0 {
 					atomic.StoreInt32(&acquireActive, 0)
 					continue
+				}
+				if reason != "acquire_retry" {
+					retryTracker.OnNewSession()
 				}
 				started := time.Now()
 				atomic.StoreInt32(&acquireActive, 1)
@@ -800,6 +872,7 @@ func main() {
 				}
 				var recent [4]AcousticResult
 				sampleCount := 0
+				maxRefRms := 0.0
 				// Leave room for the first packets to align with the microphone ring.
 				time.Sleep(time.Duration(probeWindows[0]+170) * time.Millisecond)
 				joined := false
@@ -814,6 +887,9 @@ func main() {
 					capturedAt := time.Now()
 					burstAtCapture := burstRecoveryUntil.Load()
 					res := acoustic.AnalyzeCleanTvLag(probeWindows[sampleCount%len(probeWindows)], false, 5.0, 1.15)
+					if res.RefRms > maxRefRms {
+						maxRefRms = res.RefRms
+					}
 					if hdmi && (capturedAt.UnixNano() < burstAtCapture || burstRecoveryUntil.Load() != burstAtCapture) {
 						res = AcousticResult{Status: "BURST_RECOVERY"}
 					}
@@ -852,6 +928,9 @@ func main() {
 					// Reuse the ~1200 ms of already-captured clean silent audio before giving up (zero extra wait).
 					// Lower contrast (1.05) is safe when PSR >= 6.0 AND an earlier independent short window agreed within 6 ms.
 					res := acoustic.AnalyzeCleanTvLag(1200, false, 6.0, 1.05)
+					if res.RefRms > maxRefRms {
+						maxRefRms = res.RefRms
+					}
 					logf("[acquire-long] ltv=%.2f psr=%.2f contrast=%.2f rms_ref=%.4f rms_mic=%.5f status=%s\n",
 						res.TvLagMs, res.TvPsr, res.Contrast, res.RefRms, res.MicRms, res.Status)
 					if confirmLongAcquireWindow(res, recent[:min(sampleCount, len(recent))]) {
@@ -871,9 +950,13 @@ func main() {
 					}
 					sendTelemetry(cmdSeq)
 				}
+				if atomic.LoadInt64(&atomicIsMuted) == 0 && acquireEpoch == atomic.LoadUint64(&playbackEpoch) {
+					retryTracker.OnAcquireComplete(joined, time.Now(), atomic.LoadInt64(&atomicTvVol), maxRefRms)
+				}
 				drainQueue()
 				atomic.StoreInt32(&acquireActive, 0)
-				logf("[acquire] Complete -> JOIN (dst=%d ms, hw=%t, state=%s, elapsed_ms=%d)\n", ctrl.TargetDelayMs(), ctrl.IsLowLatencyHwMode(), ctrl.State(), time.Since(started).Milliseconds())
+				logf("[acquire] Complete -> JOIN (dst=%d ms, hw=%t, state=%s, locked=%t, elapsed_ms=%d)\n",
+					ctrl.TargetDelayMs(), ctrl.IsLowLatencyHwMode(), ctrl.State(), joined, time.Since(started).Milliseconds())
 
 			case <-ticker.C:
 				// Check manual diagnostic probe trigger: /data/audiosync/cmd_probe
@@ -944,6 +1027,14 @@ func main() {
 				now := time.Now()
 				if syn3Stream.Load() && now.UnixNano()-atomic.LoadInt64(&lastPacketNano) >= int64(burstGapThreshold) {
 					ctrl.ResetLiveTracking()
+					continue
+				}
+				if retryReason, ok := retryTracker.ShouldRetry(now, atomic.LoadInt64(&atomicTvVol), res.RefRms); ok {
+					logf("[acquire-retry] %s (cur_rms=%.4f prev_rms=%.4f tv_vol=%d retry=%d/%d)\n",
+						retryReason, res.RefRms, retryTracker.lastMaxRefRms, atomic.LoadInt64(&atomicTvVol),
+						retryTracker.retriesUsed, maxAcquireRetries)
+					atomic.StoreInt32(&acquireActive, 1)
+					triggerAcquire("acquire_retry")
 					continue
 				}
 				if h, changed := ctrl.CalibrateHardwareDelay(res, queueMs, now); changed {

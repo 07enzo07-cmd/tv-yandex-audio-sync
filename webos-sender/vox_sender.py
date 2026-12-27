@@ -313,6 +313,7 @@ class VoxAudioSender:
         self.luna_pwr_proc = None
         self.luna_app_proc = None
         self.luna_output_proc = None
+        self.sound_output = None
         self.bluetooth_output = False
 
     def calc_station_volume_pct(self, tv_vol, is_muted):
@@ -615,9 +616,14 @@ class VoxAudioSender:
         if reply.get("returnValue") is not True or not isinstance(output, str) or not output:
             return False
         bluetooth = output in {"bt_soundbar", "tv_speaker_bluetooth", "tv_speaker_bt_surround", "bt_atmos"}
+        prev_output = self.sound_output
+        self.sound_output = output
         if bluetooth != self.bluetooth_output:
             self.bluetooth_output = bluetooth
             print(f"[*] Bluetooth audio output {'active' if bluetooth else 'inactive'}", flush=True)
+        if prev_output is not None and output != prev_output and not bluetooth:
+            self.pending_session_reset = True
+            print(f"[+] Sound output changed: {prev_output} -> {output} -> session_reset", flush=True)
         return True
 
     def _start_sound_output_listener(self):
