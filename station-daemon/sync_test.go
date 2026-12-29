@@ -558,6 +558,48 @@ func TestDmixAplayBufferFramesAndXrunStormDetector(t *testing.T) {
 	}
 }
 
+func TestStockDmixAutoSwitchesHwModeAndAliceLedTracker(t *testing.T) {
+	ctrl := NewSyncController(135, true, false)
+	ctrl.SetStockDmixMode(true)
+	t0 := time.Unix(1700000000, 0)
+
+	// With Sony HT-S400 (ltv=135ms >= 115ms) -> stays in stock dmix 4096/1024
+	ctrl.EnterAcquire("stream_start")
+	ok, dst, _, _ := ctrl.HandleAcquireResult(AcousticResult{Valid: true, TvLagMs: 135, TvConf: 0.9}, t0)
+	if !ok || ctrl.IsLowLatencyHwMode() || dst < 135 {
+		t.Fatalf("expected stock dmix mode for soundbar ltv=135ms, got hw=%t dst=%d", ctrl.IsLowLatencyHwMode(), dst)
+	}
+
+	// Switch to bare TV speakers (ltv=55ms < 115ms) -> auto-engages direct hw:0,0
+	ctrl.EnterAcquire("session_reset")
+	ok, dst, _, _ = ctrl.HandleAcquireResult(AcousticResult{Valid: true, TvLagMs: 55, TvConf: 0.9}, t0.Add(time.Second))
+	if !ok || !ctrl.IsLowLatencyHwMode() || dst > 60 {
+		t.Fatalf("expected hw:0,0 mode for bare TV speakers ltv=55ms, got hw=%t dst=%d", ctrl.IsLowLatencyHwMode(), dst)
+	}
+
+	// Switch back to Sony HT-S400 (ltv=135ms >= 115ms) -> returns to stock dmix
+	ctrl.EnterAcquire("session_reset")
+	ok, _, _, _ = ctrl.HandleAcquireResult(AcousticResult{Valid: true, TvLagMs: 135, TvConf: 0.9}, t0.Add(2*time.Second))
+	if !ok || ctrl.IsLowLatencyHwMode() {
+		t.Fatalf("expected return to stock dmix for soundbar ltv=135ms, got hw=%t", ctrl.IsLowLatencyHwMode())
+	}
+
+	// Alice LED tracker yields only in hw:0,0 mode and holds off 1.2s after LED turns off
+	var tr aliceLedTracker
+	if tr.Update(t0, true, false) {
+		t.Fatal("must not pause in dmix mode where Alice mixes natively")
+	}
+	if !tr.Update(t0.Add(time.Second), true, true) {
+		t.Fatal("must pause immediately when Alice LED turns on in hw:0,0 mode")
+	}
+	if !tr.Update(t0.Add(1500*time.Millisecond), false, false) {
+		t.Fatal("must stay paused during 1.2s holdoff after LED turns off")
+	}
+	if tr.Update(t0.Add(2300*time.Millisecond), false, false) {
+		t.Fatal("must resume once 1.2s holdoff expires")
+	}
+}
+
 func TestCleanTvLockNeedsAgreementAcrossWindows(t *testing.T) {
 	weak := AcousticResult{TvLagMs: 134.9, TvPsr: 4.19, Contrast: 1.13, RefRms: .17}
 	good := AcousticResult{Valid: true, TvLagMs: 135.4, TvPsr: 5.56, Contrast: 1.16, RefRms: .16}

@@ -23,6 +23,13 @@ const (
 	defaultMinQMs       = 15.0
 	defaultMinStationMs = 40
 
+	// Stock Yandex Station Mini 2 dmix (4096/1024 = 85.3 ms buffer, 21.3 ms period):
+	// immune to ALSA xruns under background CPU load; H ≈ 90..105 ms, auto-uses hw:0,0 when L_tv < 115 ms.
+	stockDmixAlsaBaseMs   = 90.0
+	stockDmixMinStationMs = 105
+	stockDmixHwTriggerMs  = 115.0
+	stockDmixMaxCalibHMs  = 125.0
+
 	// Direct ALSA playback retains a 5 ms period and leaves room for capture/network jitter.
 	hwPeriodMs          = 5
 	hwBufferMs          = 25
@@ -63,6 +70,7 @@ type SyncController struct {
 	closedLoop        bool
 	tvActuatorEnabled bool
 	lowLatencyHwMode  bool
+	stockDmixMode     bool
 
 	alsaBaseMs   float64
 	minQMs       float64
@@ -162,6 +170,43 @@ func (c *SyncController) SetLowLatencyHwMode(enabled bool) {
 	c.setLowLatencyHwModeLocked(enabled)
 }
 
+func (c *SyncController) dmixAlsaBaseMsLocked() float64 {
+	if c.stockDmixMode {
+		return stockDmixAlsaBaseMs
+	}
+	return defaultAlsaBaseMs
+}
+
+func (c *SyncController) dmixMinStationMsLocked() int {
+	if c.stockDmixMode {
+		return stockDmixMinStationMs
+	}
+	return defaultMinStationMs
+}
+
+func (c *SyncController) hwAutoTriggerMsLocked() float64 {
+	if c.stockDmixMode {
+		return stockDmixHwTriggerMs
+	}
+	return hwAutoTriggerLtvMs
+}
+
+func (c *SyncController) SetStockDmixMode(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stockDmixMode == enabled {
+		return
+	}
+	c.stockDmixMode = enabled
+	if !c.lowLatencyHwMode {
+		c.alsaBaseMs = c.dmixAlsaBaseMsLocked()
+		c.minStationMs = c.dmixMinStationMsLocked()
+		if c.dstMs < c.minStationMs {
+			c.dstMs = c.minStationMs
+		}
+	}
+}
+
 func (c *SyncController) setLowLatencyHwModeLocked(enabled bool) {
 	if c.lowLatencyHwMode == enabled {
 		return
@@ -176,9 +221,9 @@ func (c *SyncController) setLowLatencyHwModeLocked(enabled bool) {
 		c.minQMs = hwMinQMs
 		c.minStationMs = hwMinStationMs
 	} else {
-		c.alsaBaseMs = defaultAlsaBaseMs
+		c.alsaBaseMs = c.dmixAlsaBaseMsLocked()
 		c.minQMs = defaultMinQMs
-		c.minStationMs = defaultMinStationMs
+		c.minStationMs = c.dmixMinStationMsLocked()
 	}
 	if c.dstMs < c.minStationMs {
 		c.dstMs = c.minStationMs
@@ -245,7 +290,11 @@ func (c *SyncController) CalibrateHardwareDelay(res AcousticResult, queueMs floa
 		c.hardwareDelayCount = 0
 	}
 	h := res.SpkLagMs - queueMs
-	if res.SpkConf < 0.65 || h < 6 || h > 65 {
+	maxH := 65.0
+	if c.stockDmixMode && !c.lowLatencyHwMode {
+		maxH = stockDmixMaxCalibHMs
+	}
+	if res.SpkConf < 0.65 || h < 6 || h > maxH {
 		return 0, false
 	}
 	c.hardwareDelayAt = now
@@ -333,14 +382,23 @@ func (c *SyncController) HandleAcquireResult(res AcousticResult, now time.Time) 
 	c.lastConf = res.TvConf
 	c.cacheUsed = false
 
-	// Auto-engage direct hw:0,0 low-latency mode if measured L_tv is below dmix floor (< 45 ms)
-	if c.ltvBaseMs < hwAutoTriggerLtvMs && !c.lowLatencyHwMode {
+	// Auto-engage direct hw:0,0 low-latency mode if measured L_tv is below dmix floor,
+	// or return to stock dmix 4096/1024 when L_tv is high enough (e.g. Optical soundbar active).
+	hwTrigger := c.hwAutoTriggerMsLocked()
+	if c.ltvBaseMs < hwTrigger && !c.lowLatencyHwMode {
 		c.lowLatencyHwMode = true
 		c.driftIntegral = 0
 		c.driftPpm = 0
 		c.alsaBaseMs = hwAlsaBaseMs
 		c.minQMs = hwMinQMs
 		c.minStationMs = hwMinStationMs
+	} else if c.stockDmixMode && c.ltvBaseMs >= hwTrigger && c.lowLatencyHwMode {
+		c.lowLatencyHwMode = false
+		c.driftIntegral = 0
+		c.driftPpm = 0
+		c.alsaBaseMs = c.dmixAlsaBaseMsLocked()
+		c.minQMs = defaultMinQMs
+		c.minStationMs = c.dmixMinStationMsLocked()
 	}
 
 	c.allocateActuatorsLocked(now)

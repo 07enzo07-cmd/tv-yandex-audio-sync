@@ -86,6 +86,62 @@ type Player struct {
 	exitedCh   chan error
 }
 
+func isStockDmixActive() bool {
+	_, err := os.Stat("/data/audiosync/asound.lowlat.conf")
+	return err != nil
+}
+
+var aliceLedPaths = []string{
+	"/sys/class/leds/mini2:blue:ring1/brightness",
+	"/sys/class/leds/mini2:blue:ring4/brightness",
+	"/sys/class/leds/mini2:green:ring1/brightness",
+	"/sys/class/leds/mini2:green:ring4/brightness",
+}
+
+// readAliceLedActive checks blue/green ring LEDs (ignoring red mic-mute LED).
+func readAliceLedActive() bool {
+	var buf [8]byte
+	for _, p := range aliceLedPaths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		n, _ := f.Read(buf[:])
+		_ = f.Close()
+		for i := 0; i < n; i++ {
+			if buf[i] >= '1' && buf[i] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// aliceLedTracker pauses exclusive hw:0,0 playback while Alice's LED ring is lit
+// (listening/thinking/speaking) and holds off 1.2s after it turns off before resuming.
+type aliceLedTracker struct {
+	paused    bool
+	lastLitAt time.Time
+	holdoff   time.Duration
+}
+
+func (t *aliceLedTracker) Update(now time.Time, ledOn, hwModeActive bool) bool {
+	if t.holdoff <= 0 {
+		t.holdoff = 1200 * time.Millisecond
+	}
+	if ledOn {
+		t.lastLitAt = now
+		if hwModeActive {
+			t.paused = true
+		}
+		return t.paused
+	}
+	if t.paused && now.Sub(t.lastLitAt) >= t.holdoff {
+		t.paused = false
+	}
+	return t.paused
+}
+
 func dmixAplayBufferFrames(targetDelayMs int) int {
 	if targetDelayMs >= 80 {
 		return 1920 // 40 ms (4x480), matches dmix_spk slave ring 1:1 when headroom allows
@@ -96,28 +152,28 @@ func dmixAplayBufferFrames(targetDelayMs int) int {
 // StartWithFallback launches aplay in direct hw:0,0 low-latency mode when wantHw is true.
 // If hw:0,0 is busy (e.g. Alice is speaking) or exits during startup, it automatically
 // falls back to 'default' (dmix 1920/480) and returns actualHw=false.
-func (p *Player) StartWithFallback(wantHw bool, targetDelayMs int) (actualHw bool, err error) {
+func (p *Player) StartWithFallback(wantHw bool, targetDelayMs int, stockDmix bool) (actualHw bool, err error) {
 	if wantHw {
-		if err := p.startDevice(true, targetDelayMs); err == nil {
+		if err := p.startDevice(true, targetDelayMs, stockDmix); err == nil {
 			p.mu.Lock()
 			ch := p.exitedCh
 			p.mu.Unlock()
 			select {
 			case exitErr := <-ch:
-				logf("[station-rx] hw:0,0 busy/exited early (%v) -> falling back to default (dmix 1920/480)\n", exitErr)
+				logf("[station-rx] hw:0,0 busy/exited early (%v) -> falling back to default (dmix)\n", exitErr)
 				p.Stop()
 			case <-time.After(40 * time.Millisecond):
 				return true, nil
 			}
 		} else {
-			logf("[station-rx] hw:0,0 start error (%v) -> falling back to default (dmix 1920/480)\n", err)
+			logf("[station-rx] hw:0,0 start error (%v) -> falling back to default (dmix)\n", err)
 		}
 	}
-	err = p.startDevice(false, targetDelayMs)
+	err = p.startDevice(false, targetDelayMs, stockDmix)
 	return false, err
 }
 
-func (p *Player) startDevice(hwMode bool, targetDelayMs int) error {
+func (p *Player) startDevice(hwMode bool, targetDelayMs int, stockDmix bool) error {
 	p.Stop()
 
 	p.mu.Lock()
@@ -137,8 +193,21 @@ func (p *Player) startDevice(hwMode bool, targetDelayMs int) error {
 			"-c", "2",
 			"-",
 		}
+	} else if stockDmix {
+		// Stock Yandex Station Mini 2 dmix (7680/960): use 3840/960 (80 ms buf, 20 ms period = 4x SYN3 frames)
+		args = []string{
+			"-D", "default",
+			"--buffer-size=3840",
+			"--period-size=960",
+			"-R", "40000",
+			"-t", "raw",
+			"-f", "S16_LE",
+			"-r", "48000",
+			"-c", "2",
+			"-",
+		}
 	} else {
-		// Route through 'default' (softvol -> dmix_spk_plug -> dmix_spk 1920/480) to preserve amixer Master and Alice
+		// Low-latency dmix (1920/480 = 40 ms buffer, 10 ms period)
 		bufFrames := dmixAplayBufferFrames(targetDelayMs)
 		startThreshUs := "20000"
 		if bufFrames >= 1920 {
@@ -723,14 +792,20 @@ func main() {
 	initialBassStrength := readBassBoostStrength()
 	var bassBoostBits atomic.Uint64
 	bassBoostBits.Store(math.Float64bits(initialBassStrength))
+	stockDmix := isStockDmixActive()
 	ctrl := NewSyncController(initialDelay, closedLoop, tvActEnabled)
+	ctrl.SetStockDmixMode(stockDmix)
 	acoustic := NewAcousticEstimator()
 	acoustic.StartPassiveDmaReader()
 
 	disableWifiPowerSave("wlan0")
 
-	logf("[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix H_min=%.0f/Q_min=%.0f ms, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
-		addr.String(), closedLoop, tvActEnabled, initialDelay, initialBassStrength, defaultAlsaBaseMs, defaultMinQMs, hwAlsaBaseMs, hwMinQMs)
+	dmixLabel := "1920/480"
+	if stockDmix {
+		dmixLabel = "stock-7680/960(aplay-3840/960)"
+	}
+	logf("[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix=%s, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
+		addr.String(), closedLoop, tvActEnabled, initialDelay, initialBassStrength, dmixLabel, hwAlsaBaseMs, hwMinQMs)
 
 	// Poll /data/audiosync/bass_boost once per second for click-free live A/B toggling
 	go func() {
@@ -761,6 +836,7 @@ func main() {
 		atomicStationVolPct int64 = 33
 		playbackEpoch       uint64
 		acquireActive       int32 // 1 while in ACQUIRE/probe (playback paused silently)
+		alicePaused         int32 // 1 while Alice LED ring is active in hw:0,0 mode (yields speaker to Alice)
 		muteFadeReq         int32 // 1 to trigger immediate 20 ms fade-out & stop
 		maxPacketGapNs      atomic.Int64
 		burstRecoveryUntil  atomic.Int64
@@ -862,11 +938,24 @@ func main() {
 		}
 	}
 
-	// 1. Standby & Watchdog Goroutine
+	// 1. Standby, Watchdog & Alice LED Yield Goroutine
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
+		var aliceLed aliceLedTracker
 		for range ticker.C {
 			player.recoverBlockedWrite()
+			now := time.Now()
+			prevAlice := atomic.LoadInt32(&alicePaused) != 0
+			nextAlice := aliceLed.Update(now, readAliceLedActive(), player.IsHwMode() || prevAlice)
+			if nextAlice != prevAlice {
+				if nextAlice {
+					atomic.StoreInt32(&alicePaused, 1)
+					logf("[alice-yield] Alice LED active in hw:0,0 mode -> pausing TV audio so Alice can listen & reply\n")
+				} else {
+					atomic.StoreInt32(&alicePaused, 0)
+					logf("[alice-yield] Alice finished -> resuming TV audio sync\n")
+				}
+			}
 			last := atomic.LoadInt64(&lastPacketNano)
 			if last == 0 {
 				continue
@@ -1295,10 +1384,13 @@ func main() {
 	var xrunStorm xrunStormDetector
 
 	for {
-		// Wait while idle, muted, or in silent ACQUIRE
-		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 {
+		// Wait while idle, muted, Alice active (in hw:0,0), or in silent ACQUIRE
+		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || atomic.LoadInt32(&alicePaused) != 0 {
 			if player.IsRunning() {
 				player.Stop()
+			}
+			if atomic.LoadInt32(&alicePaused) != 0 {
+				drainQueue()
 			}
 			time.Sleep(10 * time.Millisecond)
 			continue
@@ -1309,7 +1401,7 @@ func main() {
 		primeBytes := int64(math.Max(minPrimeMs, targetQMs) * 192.0) // 192 bytes/ms @ 48kHz stereo S16_LE
 
 		for atomic.LoadInt64(&queuedBytes) < primeBytes {
-			if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 {
+			if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || atomic.LoadInt32(&alicePaused) != 0 {
 				break
 			}
 			time.Sleep(3 * time.Millisecond)
@@ -1317,7 +1409,7 @@ func main() {
 			targetQMs = ctrl.TargetQueueMs()
 			primeBytes = int64(math.Max(minPrimeMs, targetQMs) * 192.0)
 		}
-		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 {
+		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || atomic.LoadInt32(&alicePaused) != 0 {
 			continue
 		}
 
@@ -1340,8 +1432,8 @@ func main() {
 		}
 
 		controllerHw := ctrl.IsLowLatencyHwMode()
-		wantHw := controllerHw && isExclusiveHwAllowed()
-		actualHw, err := player.StartWithFallback(wantHw, ctrl.TargetDelayMs())
+		wantHw := controllerHw && (isExclusiveHwAllowed() || stockDmix)
+		actualHw, err := player.StartWithFallback(wantHw, ctrl.TargetDelayMs(), stockDmix)
 		if err != nil {
 			logf("[station-rx] aplay start failed: %v\n", err)
 			time.Sleep(50 * time.Millisecond)
@@ -1399,6 +1491,21 @@ func main() {
 		for player.IsRunning() {
 			if atomic.LoadInt32(&acquireActive) != 0 {
 				player.Stop()
+				break
+			}
+			if atomic.LoadInt32(&alicePaused) != 0 {
+				select {
+				case f := <-queue:
+					atomic.AddInt64(&queuedBytes, -int64(len(f.pcm)))
+					out := applyFade(f.pcm, 1.0, 0.0)
+					if player.IsHwMode() {
+						out = softVol.ScalePCM(out, softVolBuf, int(atomic.LoadInt64(&atomicStationVolPct)))
+					}
+					_ = player.Write(out)
+				default:
+				}
+				player.Stop()
+				drainQueue()
 				break
 			}
 			if atomic.SwapInt32(&muteFadeReq, 0) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 {
