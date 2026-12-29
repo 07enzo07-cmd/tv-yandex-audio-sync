@@ -655,6 +655,23 @@ func playbackQueueLimit(targetMs float64, hw, recovering bool) int64 {
 	return int64((targetMs + headroomMs) * 192)
 }
 
+// aplayStartupPrefillMs returns how many ms of audio a freshly launched aplay
+// drains from the Go queue to fill its ALSA ring buffer before reaching steady state.
+// Pre-buffering targetQ + prefillMs before starting aplay ensures the very first
+// audible sample lands on-time at dst (0 ms startup lag, no 4-second -20000ppm ramp).
+func aplayStartupPrefillMs(hwMode, stockDmix bool, targetDelayMs int) float64 {
+	if hwMode {
+		return 0
+	}
+	if stockDmix {
+		return 80.0 // --buffer-size=3840 (80 ms)
+	}
+	if dmixAplayBufferFrames(targetDelayMs) >= 1920 {
+		return 40.0 // --buffer-size=1920 (40 ms)
+	}
+	return 30.0 // --buffer-size=1440 (30 ms)
+}
+
 // trimQueueAfterXrun drops stale queued frames down to targetQMs+5 ms right after
 // an ALSA underrun so aplay recovery never turns into a multi-second audio lag.
 func trimQueueAfterXrun(queue chan queuedFrame, queuedBytes *int64, droppedPkts *uint64, current queuedFrame, pipeBytes int64, targetQMs float64) (queuedFrame, int) {
@@ -836,6 +853,7 @@ func main() {
 		atomicStationVolPct int64 = 33
 		playbackEpoch       uint64
 		acquireActive       int32 // 1 while in ACQUIRE/probe (playback paused silently)
+		prefillActive       int32 // 1 while draining startup prefill into a freshly opened aplay
 		alicePaused         int32 // 1 while Alice LED ring is active in hw:0,0 mode (yields speaker to Alice)
 		muteFadeReq         int32 // 1 to trigger immediate 20 ms fade-out & stop
 		maxPacketGapNs      atomic.Int64
@@ -847,7 +865,11 @@ func main() {
 
 	queue := make(chan queuedFrame, 400)
 	enqueue := func(f queuedFrame, recovering bool) {
-		maxBytes := playbackQueueLimit(ctrl.TargetQueueMs(), ctrl.IsLowLatencyHwMode(), recovering)
+		prefillMs := 0.0
+		if !player.IsRunning() || atomic.LoadInt32(&prefillActive) != 0 {
+			prefillMs = aplayStartupPrefillMs(ctrl.IsLowLatencyHwMode(), stockDmix, ctrl.TargetDelayMs())
+		}
+		maxBytes := playbackQueueLimit(ctrl.TargetQueueMs()+prefillMs, ctrl.IsLowLatencyHwMode(), recovering)
 		inFlight := int64(len(f.pcm))
 		if recovering {
 			inFlight += int64(player.PipeQueuedBytes())
@@ -1398,7 +1420,8 @@ func main() {
 
 		minPrimeMs := ctrl.MinQueueMs()
 		targetQMs := ctrl.TargetQueueMs()
-		primeBytes := int64(math.Max(minPrimeMs, targetQMs) * 192.0) // 192 bytes/ms @ 48kHz stereo S16_LE
+		prefillMs := aplayStartupPrefillMs(ctrl.IsLowLatencyHwMode(), stockDmix, ctrl.TargetDelayMs())
+		primeBytes := int64((math.Max(minPrimeMs, targetQMs) + prefillMs) * 192.0) // 192 bytes/ms @ 48kHz stereo S16_LE
 
 		for atomic.LoadInt64(&queuedBytes) < primeBytes {
 			if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || atomic.LoadInt32(&alicePaused) != 0 {
@@ -1407,7 +1430,8 @@ func main() {
 			time.Sleep(3 * time.Millisecond)
 			minPrimeMs = ctrl.MinQueueMs()
 			targetQMs = ctrl.TargetQueueMs()
-			primeBytes = int64(math.Max(minPrimeMs, targetQMs) * 192.0)
+			prefillMs = aplayStartupPrefillMs(ctrl.IsLowLatencyHwMode(), stockDmix, ctrl.TargetDelayMs())
+			primeBytes = int64((math.Max(minPrimeMs, targetQMs) + prefillMs) * 192.0)
 		}
 		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || atomic.LoadInt32(&alicePaused) != 0 {
 			continue
@@ -1433,21 +1457,25 @@ func main() {
 
 		controllerHw := ctrl.IsLowLatencyHwMode()
 		wantHw := controllerHw && (isExclusiveHwAllowed() || stockDmix)
+		atomic.StoreInt32(&prefillActive, 1)
 		actualHw, err := player.StartWithFallback(wantHw, ctrl.TargetDelayMs(), stockDmix)
 		if err != nil {
+			atomic.StoreInt32(&prefillActive, 0)
 			logf("[station-rx] aplay start failed: %v\n", err)
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		if atomic.LoadInt32(&acquireActive) != 0 || atomic.LoadInt64(&atomicIsMuted) != 0 || !player.IsRunning() {
+			atomic.StoreInt32(&prefillActive, 0)
 			player.Stop()
 			continue
 		}
 		if actualHw != controllerHw {
 			ctrl.SetLowLatencyHwMode(actualHw)
 		}
-		// Trim any frames that arrived during the 40 ms hw:0,0 startup check so we JOIN right at targetQ
-		joinPrimeBytes := int64(math.Max(ctrl.MinQueueMs(), ctrl.TargetQueueMs()) * 192.0)
+		// Trim any frames that arrived during the 40 ms startup check so we JOIN right at targetQ + prefill
+		actualPrefillMs := aplayStartupPrefillMs(actualHw, stockDmix, ctrl.TargetDelayMs())
+		joinPrimeBytes := int64((math.Max(ctrl.MinQueueMs(), ctrl.TargetQueueMs()) + actualPrefillMs) * 192.0)
 		for atomic.LoadInt64(&queuedBytes) > joinPrimeBytes+960 {
 			select {
 			case old := <-queue:
@@ -1462,8 +1490,8 @@ func main() {
 		softVol.Reset(initVolPct)
 		ctrl.ResetDriftPI()
 		ctrl.MarkJoined()
-		logf("[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms\n",
-			actualHw, ctrl.State(), ctrl.TargetDelayMs(), ctrl.TargetQueueMs())
+		logf("[station-rx] aplay started (hw=%t) state=%s dst=%d ms targetQ=%.1f ms prefill=%.0f ms\n",
+			actualHw, ctrl.State(), ctrl.TargetDelayMs(), ctrl.TargetQueueMs(), actualPrefillMs)
 
 		emaQMs := ctrl.TargetQueueMs()
 		windowQueueMs := emaQMs
@@ -1471,6 +1499,10 @@ func main() {
 		lastPiTime := time.Now()
 		fadeInMsLeft := 40.0 // 40 ms linear fade-in on JOIN
 		startupFrames := 0
+		prefillFrames := int(math.Round(actualPrefillMs / 5.0))
+		if prefillFrames <= 0 {
+			atomic.StoreInt32(&prefillActive, 0)
+		}
 		steadyWait := 25 * time.Millisecond
 		if syn3Stream.Load() {
 			steadyWait = 20 * time.Millisecond
@@ -1551,9 +1583,9 @@ func main() {
 				}
 				pipeBytes := int64(player.PipeQueuedBytes())
 				startupFrames++
-				// After aplay finishes opening ALSA (~30-40ms), trim any startup arrival overshoot
-				// right back to targetQMs once so restarts never cause a 2-3s +20ms echo.
-				if startupFrames == 8 {
+				// After aplay finishes draining prefillFrames into its ALSA buffer and opening ALSA,
+				// trim any startup arrival overshoot right back to targetQMs once.
+				if startupFrames == prefillFrames+8 {
 					var trimmed int
 					f, trimmed = trimQueueAfterXrun(queue, &queuedBytes, &droppedPkts, f, pipeBytes, targetQMs)
 					if trimmed > 0 {
@@ -1572,20 +1604,32 @@ func main() {
 					}
 				}
 				curQMs := float64(atomic.LoadInt64(&queuedBytes)+pipeBytes) / 192.0
-				emaQMs = 0.04*curQMs + 0.96*emaQMs
-
-				errQMs := emaQMs - targetQMs
 				now := time.Now()
-				dt := now.Sub(lastPiTime).Seconds()
-				driftPpm := ctrl.UpdateClockDriftPI(errQMs, dt, syn3Stream.Load())
-				windowQueueMs += math.Min(1, dt/0.65) * (curQMs - windowQueueMs)
-				trackQueueBits.Store(math.Float64bits(windowQueueMs))
-				lastPiTime = now
+				rate := 0.0
+				if startupFrames <= prefillFrames {
+					// Initial burst filling aplay's ALSA ring buffer: keep 1.0x rate and freeze PI.
+					lastPiTime = now
+					if startupFrames == prefillFrames {
+						atomic.StoreInt32(&prefillActive, 0)
+					}
+				} else {
+					if startupFrames == prefillFrames+1 {
+						emaQMs = curQMs
+					} else {
+						emaQMs = 0.04*curQMs + 0.96*emaQMs
+					}
+					errQMs := emaQMs - targetQMs
+					dt := now.Sub(lastPiTime).Seconds()
+					driftPpm := ctrl.UpdateClockDriftPI(errQMs, dt, syn3Stream.Load())
+					windowQueueMs += math.Min(1, dt/0.65) * (curQMs - windowQueueMs)
+					trackQueueBits.Store(math.Float64bits(windowQueueMs))
+					lastPiTime = now
 
-				// Keep the sampling phase continuous while the queue servo changes its rate.
-				rate := -driftPpm * 1e-6
-				if math.Abs(errQMs) > 3 {
-					rate -= math.Max(-0.015, math.Min(0.015, errQMs*0.0008))
+					// Keep the sampling phase continuous while the queue servo changes its rate.
+					rate = -driftPpm * 1e-6
+					if math.Abs(errQMs) > 3 {
+						rate -= math.Max(-0.015, math.Min(0.015, errQMs*0.0008))
+					}
 				}
 				discontinuity := hasPrevious && (f.seq != previousSeq+1 || previousGap != f.isPLC)
 				out := retimer.convert(f.pcm, retimeBuf, rate, discontinuity)
