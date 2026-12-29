@@ -23,12 +23,12 @@ const (
 	defaultMinQMs       = 15.0
 	defaultMinStationMs = 40
 
-	// Stock Yandex Station Mini 2 dmix (4096/1024 = 85.3 ms buffer, 21.3 ms period):
-	// immune to ALSA xruns under background CPU load; H ≈ 90..105 ms, auto-uses hw:0,0 when L_tv < 115 ms.
-	stockDmixAlsaBaseMs   = 90.0
-	stockDmixMinStationMs = 105
-	stockDmixHwTriggerMs  = 115.0
-	stockDmixMaxCalibHMs  = 125.0
+	// Stock Yandex Station Mini 2 dmix (7680/960, aplay 3840/960 = 80 ms buf, 20 ms period):
+	// immune to ALSA xruns under background CPU load; measured H ≈ 112 ms, auto-uses hw:0,0 when L_tv < 125 ms.
+	stockDmixAlsaBaseMs   = 112.0
+	stockDmixMinStationMs = 127
+	stockDmixHwTriggerMs  = 125.0
+	stockDmixMaxCalibHMs  = 130.0
 
 	// Direct ALSA playback retains a 5 ms period and leaves room for capture/network jitter.
 	hwPeriodMs          = 5
