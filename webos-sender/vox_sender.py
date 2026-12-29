@@ -259,54 +259,115 @@ class TvDelayActuator:
 
 class AlsaSpkDelayController:
     """Applies hardware post-tap Realtek ADSP speaker delay ('Delay InputOutput' on hw:0)
-    so built-in TV speakers align to 0 ms with an Optical soundbar in tv_external_speaker mode."""
+    so built-in TV speakers align to 0 ms with an Optical soundbar in tv_external_speaker mode.
 
-    def __init__(self, optical_delay_ms=0, writer=None):
+    Realtek ADSP 'Delay InputOutput' (37-int ALSA mixer control) read layout:
+      vals[3]  = current input_delay (ms) set by audiod for A/V lip-sync (e.g. 49/64 ms on YouTube)
+      vals[24] = current output_delay (ms) for output_type=1 (built-in TV speakers)
+    Write format (first 5 ints):
+      [input_type=1, input_port_num=1, input_delay, output_type=1 (SPK), output_delay_ms]
+    """
+
+    INPUT_DELAY_IDX = 3
+    SPK_OUTPUT_DELAY_IDX = 24
+
+    def __init__(self, optical_delay_ms=0, writer=None, reader=None):
         self.optical_delay_ms = max(0, min(250, int(optical_delay_ms)))
         self._writer = writer or self._default_write_hw_delay
+        self._reader = reader or (None if writer is not None else self._default_read_hw_delay)
         self._lock = threading.Lock()
         self._lib = None
         self._lib_failed = False
+        self._hctl = None
+        self._elem = None
+        self._eid = None
+        self._ev = None
         self.last_applied_ms = None
 
-    def _default_write_hw_delay(self, delay_ms):
+    def _close_hctl_locked(self):
+        if self._hctl is not None and self._lib is not None:
+            try:
+                self._lib.snd_hctl_close(self._hctl)
+            except Exception:
+                pass
+        self._hctl = None
+        self._elem = None
+        self._eid = None
+        self._ev = None
+
+    def close(self):
+        with self._lock:
+            self._close_hctl_locked()
+
+    def _ensure_hctl_locked(self):
         if self._lib_failed:
             return False
+        if self._hctl is not None and self._elem is not None:
+            return True
         try:
             if self._lib is None:
                 lib = ctypes.CDLL("libasound.so.2")
                 lib.snd_ctl_elem_id_sizeof.restype = ctypes.c_size_t
                 lib.snd_ctl_elem_value_sizeof.restype = ctypes.c_size_t
                 lib.snd_hctl_find_elem.restype = ctypes.c_void_p
+                lib.snd_ctl_elem_value_get_integer.restype = ctypes.c_long
                 self._lib = lib
             lib = self._lib
             hctl = ctypes.c_void_p()
             if lib.snd_hctl_open(ctypes.byref(hctl), b"hw:0", 0) != 0:
                 return False
-            try:
-                if lib.snd_hctl_load(hctl) != 0:
-                    return False
-                eid = ctypes.create_string_buffer(lib.snd_ctl_elem_id_sizeof())
-                lib.snd_ctl_elem_id_set_interface(eid, 2)  # SND_CTL_ELEM_IFACE_MIXER
-                lib.snd_ctl_elem_id_set_name(eid, b"Delay InputOutput")
-                elem = lib.snd_hctl_find_elem(hctl, eid)
-                if not elem:
-                    return False
-                ev = ctypes.create_string_buffer(lib.snd_ctl_elem_value_sizeof())
-                lib.snd_ctl_elem_value_set_id(ev, eid)
-                if lib.snd_hctl_elem_read(elem, ev) != 0:
-                    return False
-                # [input_type=1, input_port_num=1, input_delay=0, output_type=1 (SPK), output_delay=ms]
-                for idx, val in enumerate((1, 1, 0, 1, int(delay_ms))):
-                    lib.snd_ctl_elem_value_set_integer(ev, idx, ctypes.c_long(val))
-                return lib.snd_hctl_elem_write(elem, ev) == 0
-            finally:
+            if lib.snd_hctl_load(hctl) != 0:
                 lib.snd_hctl_close(hctl)
+                return False
+            eid = ctypes.create_string_buffer(lib.snd_ctl_elem_id_sizeof())
+            lib.snd_ctl_elem_id_set_interface(eid, 2)  # SND_CTL_ELEM_IFACE_MIXER
+            lib.snd_ctl_elem_id_set_name(eid, b"Delay InputOutput")
+            elem = lib.snd_hctl_find_elem(hctl, eid)
+            if not elem:
+                lib.snd_hctl_close(hctl)
+                return False
+            ev = ctypes.create_string_buffer(lib.snd_ctl_elem_value_sizeof())
+            lib.snd_ctl_elem_value_set_id(ev, eid)
+            self._hctl = hctl
+            self._elem = elem
+            self._eid = eid
+            self._ev = ev
+            return True
         except OSError:
             self._lib_failed = True
             return False
         except Exception:
+            self._close_hctl_locked()
             return False
+
+    def _read_state_locked(self):
+        for _ in range(2):
+            if not self._ensure_hctl_locked():
+                return None, None
+            if self._lib.snd_hctl_elem_read(self._elem, self._ev) == 0:
+                in_d = int(self._lib.snd_ctl_elem_value_get_integer(self._ev, self.INPUT_DELAY_IDX))
+                spk_d = int(self._lib.snd_ctl_elem_value_get_integer(self._ev, self.SPK_OUTPUT_DELAY_IDX))
+                if not (0 <= in_d <= 500):
+                    in_d = 0
+                return in_d, spk_d
+            self._close_hctl_locked()
+        return None, None
+
+    def _default_read_hw_delay(self):
+        return self._read_state_locked()
+
+    def _default_write_hw_delay(self, delay_ms):
+        for _ in range(2):
+            in_d, _ = self._read_state_locked()
+            if in_d is None:
+                return False
+            # Preserve audiod's A/V lip-sync input_delay while setting SPK output_delay.
+            for idx, val in enumerate((1, 1, int(in_d), 1, int(delay_ms))):
+                self._lib.snd_ctl_elem_value_set_integer(self._ev, idx, ctypes.c_long(val))
+            if self._lib.snd_hctl_elem_write(self._elem, self._ev) == 0:
+                return True
+            self._close_hctl_locked()
+        return False
 
     def target_for_output(self, sound_output):
         if self.optical_delay_ms <= 0:
@@ -329,6 +390,26 @@ class AlsaSpkDelayController:
                         f"[*] Hardware TV speaker DSP delay -> {target} ms (soundOutput={sound_output or '-'})",
                         flush=True,
                     )
+            return ok
+
+    def ensure_for_output(self, sound_output):
+        """Re-apply SPK delay if audiod silently overwrote Delay InputOutput mid-app
+        (e.g. YouTube switching videos/codecs resets output_delay 74 -> 60 ms)."""
+        if self.optical_delay_ms <= 0 or sound_output != "tv_external_speaker" or self._reader is None:
+            return False
+        target = self.target_for_output(sound_output)
+        with self._lock:
+            in_d, cur_spk = self._reader()
+            if cur_spk is None or cur_spk == target:
+                return False
+            ok = bool(self._writer(target))
+            if ok:
+                self.last_applied_ms = target
+                print(
+                    f"[*] Hardware TV speaker DSP delay restored: {cur_spk} -> {target} ms "
+                    f"(input_delay={in_d}, soundOutput={sound_output})",
+                    flush=True,
+                )
             return ok
 
 
@@ -445,6 +526,23 @@ class VoxAudioSender:
         t = threading.Timer(delay_sec, _apply)
         t.daemon = True
         t.start()
+
+    def _start_spk_delay_watchdog(self):
+        if self.spk_delay_ctrl.optical_delay_ms <= 0:
+            return
+
+        def watchdog():
+            while self.running:
+                time.sleep(1.0)
+                if not self.running:
+                    break
+                if self.tv_active and self.sound_output == "tv_external_speaker":
+                    try:
+                        self.spk_delay_ctrl.ensure_for_output(self.sound_output)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=watchdog, daemon=True).start()
 
     def build_syn3_packet(self, seq, sample_index, capture_ts_ms, pcm_chunk,
                           force_muted=None, session_reset=False, low_latency=None):
@@ -911,6 +1009,7 @@ class VoxAudioSender:
         self._start_power_listener()
         self._start_foreground_app_listener()
         self._start_sound_output_listener()
+        self._start_spk_delay_watchdog()
         self._start_sack_listener()
 
         seq = 0

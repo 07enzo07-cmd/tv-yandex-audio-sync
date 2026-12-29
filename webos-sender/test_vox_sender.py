@@ -314,6 +314,32 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         self.assertFalse(ctrl_off.sync_for_output("tv_external_speaker", force=True))
         self.assertEqual(writes_off, [])
 
+    def test_optical_spk_delay_watchdog_restores_audiod_overwrite(self):
+        hw_state = {"in": 64, "spk": 74}
+        writes = []
+
+        def fake_reader():
+            return hw_state["in"], hw_state["spk"]
+
+        def fake_writer(ms):
+            writes.append((hw_state["in"], ms))
+            hw_state["spk"] = ms
+            return True
+
+        ctrl = AlsaSpkDelayController(optical_delay_ms=74, writer=fake_writer, reader=fake_reader)
+        # Already at 74 ms -> no-op
+        self.assertFalse(ctrl.ensure_for_output("tv_external_speaker"))
+        self.assertEqual(writes, [])
+        # audiod overwrites SPK delay to 60 ms mid-YouTube video -> restored to 74 ms
+        hw_state["spk"] = 60
+        self.assertTrue(ctrl.ensure_for_output("tv_external_speaker"))
+        self.assertEqual(writes, [(64, 74)])
+        self.assertEqual(hw_state["spk"], 74)
+        # Bare TV speakers -> watchdog does not interfere with audiod
+        hw_state["spk"] = 60
+        self.assertFalse(ctrl.ensure_for_output("tv_speaker"))
+        self.assertEqual(writes, [(64, 74)])
+
 
 if __name__ == "__main__":
     unittest.main()
