@@ -941,3 +941,23 @@ func TestAplayStartupPrefillMs(t *testing.T) {
 		t.Fatalf("lowlat dmix (1440) prefill = %.1f, want 30.0", got)
 	}
 }
+
+func TestConfirmRejectsSubPhysicalTvLag(t *testing.T) {
+	false1 := AcousticResult{Valid: true, TvLagMs: 21.51, TvPsr: 8.48, Contrast: 1.21, RefRms: 0.0987}
+	false2 := AcousticResult{Valid: false, TvLagMs: 27.93, TvPsr: 4.62, Contrast: 1.26, RefRms: 0.1400}
+	if got, ok := confirmTvWindows(false2, []AcousticResult{false1}); ok {
+		t.Fatalf("must reject sub-35ms false lock, got %.2f ms", got.TvLagMs)
+	}
+	if confirmLongAcquireWindow(false1, []AcousticResult{false2}) {
+		t.Fatal("confirmLongAcquireWindow must reject sub-35ms false lock")
+	}
+	if got, ok := confirmHDMIWindows(false1, []AcousticResult{false1, false1}); ok {
+		t.Fatalf("confirmHDMIWindows must reject sub-35ms false lock, got %.2f ms", got.TvLagMs)
+	}
+	// Real TV + soundbar peak still locks cleanly
+	real1 := AcousticResult{Valid: true, TvLagMs: 129.42, TvPsr: 8.48, Contrast: 1.26, RefRms: 0.1381}
+	real2 := AcousticResult{Valid: true, TvLagMs: 131.11, TvPsr: 8.69, Contrast: 1.42, RefRms: 0.1191}
+	if got, ok := confirmTvWindows(real2, []AcousticResult{false1, real1}); !ok || math.Abs(got.TvLagMs-130.265) > 0.1 {
+		t.Fatalf("expected clean lock at ~130.27 ms, got ok=%v lag=%.2f", ok, got.TvLagMs)
+	}
+}

@@ -691,13 +691,18 @@ func trimQueueAfterXrun(queue chan queuedFrame, queuedBytes *int64, droppedPkts 
 	return current, trimmed
 }
 
+// Physical lower bound for TV speaker acoustic lag after ALSA loopback capture
+// (bare VOX speakers in HDMI Game Mode are >= 50 ms; anything below 35 ms is
+// periodic/noise false correlation and must never lock ACQUIRE).
+const minValidTvLagMs = 35.0
+
 // Agree across independent microphone windows before updating the target.
 func confirmTvWindows(current AcousticResult, recent []AcousticResult) (AcousticResult, bool) {
-	if current.TvPsr < 4 || current.Contrast < 1.10 || current.RefRms < 0.004 {
+	if current.TvLagMs < minValidTvLagMs || current.TvPsr < 4 || current.Contrast < 1.10 || current.RefRms < 0.004 {
 		return AcousticResult{}, false
 	}
 	for _, prior := range recent {
-		if prior.TvPsr < 4 || prior.Contrast < 1.10 || prior.RefRms < 0.004 {
+		if prior.TvLagMs < minValidTvLagMs || prior.TvPsr < 4 || prior.Contrast < 1.10 || prior.RefRms < 0.004 {
 			continue
 		}
 		delta := math.Abs(prior.TvLagMs - current.TvLagMs)
@@ -722,11 +727,11 @@ func confirmTvWindows(current AcousticResult, recent []AcousticResult) (Acoustic
 // playback (where musical harmonics keep contrast around 1.05..1.14) only when
 // PSR >= 6.0 and at least one earlier short window agreed within 6 ms.
 func confirmLongAcquireWindow(longRes AcousticResult, recent []AcousticResult) bool {
-	if !longRes.Valid || longRes.TvPsr < 6.0 || longRes.Contrast < 1.05 {
+	if !longRes.Valid || longRes.TvLagMs < minValidTvLagMs || longRes.TvPsr < 6.0 || longRes.Contrast < 1.05 {
 		return false
 	}
 	for _, r := range recent {
-		if r.TvPsr >= 4.5 && math.Abs(r.TvLagMs-longRes.TvLagMs) <= 6.0 {
+		if r.TvLagMs >= minValidTvLagMs && r.TvPsr >= 4.5 && math.Abs(r.TvLagMs-longRes.TvLagMs) <= 6.0 {
 			return true
 		}
 	}
@@ -735,15 +740,15 @@ func confirmLongAcquireWindow(longRes AcousticResult, recent []AcousticResult) b
 
 // HDMI startup requires three independent windows within the same 8 ms band.
 func confirmHDMIWindows(current AcousticResult, recent []AcousticResult) (AcousticResult, bool) {
-	if !current.Valid {
+	if !current.Valid || current.TvLagMs < minValidTvLagMs {
 		return AcousticResult{}, false
 	}
 	for i, first := range recent {
-		if !first.Valid || math.Abs(first.TvLagMs-current.TvLagMs) > 8 {
+		if !first.Valid || first.TvLagMs < minValidTvLagMs || math.Abs(first.TvLagMs-current.TvLagMs) > 8 {
 			continue
 		}
 		for _, second := range recent[i+1:] {
-			if !second.Valid || math.Abs(second.TvLagMs-current.TvLagMs) > 8 ||
+			if !second.Valid || second.TvLagMs < minValidTvLagMs || math.Abs(second.TvLagMs-current.TvLagMs) > 8 ||
 				math.Abs(first.TvLagMs-second.TvLagMs) > 8 {
 				continue
 			}
