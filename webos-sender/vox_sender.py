@@ -470,6 +470,7 @@ class VoxAudioSender:
         self._tx_err_window_start = 0.0
         self._tx_err_window_count = 0
         self._dual_tid_backoff_until = 0.0
+        self._last_sock_reopen = 0.0
 
         self.sock = None
         self.sock_be = None
@@ -583,7 +584,42 @@ class VoxAudioSender:
         )
         return header + pcm_chunk
 
-    def _record_tx_error(self, exc):
+    def _open_tx_sockets(self):
+        for s in (self.sock, self.sock_be):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Cap kernel UDP TX buffer (~120 ms max vs old 900 ms bufferbloat at 262 KB,
+            # while large enough to survive brief ARP/reassociate hiccups without sticking in EAGAIN).
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        except Exception:
+            pass
+        try:
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)  # DSCP EF (AC_VO)
+        except Exception:
+            pass
+        self.sock.setblocking(False)
+
+        self.sock_be = None
+        if self.cfg.get("dual_tid", True):
+            self.sock_be = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                # Tighter TX buffer on duplicate socket (~50 ms) so dup hits EAGAIN first and
+                # triggers dual_tid backoff (400 -> 200 pps) before the primary AC_VO stream stalls.
+                self.sock_be.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+            except Exception:
+                pass
+            try:
+                self.sock_be.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)  # DSCP CS4 (AC_VI)
+            except Exception:
+                pass
+            self.sock_be.setblocking(False)
+
+    def _record_tx_error(self, exc, is_primary=False):
         self.tx_errors += 1
         err_no = getattr(exc, "errno", 0) or 0
         if err_no:
@@ -605,6 +641,19 @@ class VoxAudioSender:
                     f"-> pausing dual_tid duplication for 30s (400 -> 200 pps)",
                     flush=True,
                 )
+        # Self-heal if primary socket sticks in EAGAIN/ENETUNREACH (e.g. after Wi-Fi reassociate).
+        if is_primary and self._tx_err_window_count >= 40 and (now - self._last_sock_reopen) >= 3.0:
+            if isinstance(self.sock, socket.socket):
+                self._last_sock_reopen = now
+                self._tx_err_window_count = 0
+                try:
+                    self._open_tx_sockets()
+                    print(
+                        f"[!] Reopened UDP TX sockets after sustained errors (errno={self.last_tx_errno})",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
 
     def send_audio_packet(self, pkt, session_reset=False):
         """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_VI (0x80).
@@ -619,19 +668,19 @@ class VoxAudioSender:
         try:
             self.sock.sendto(pkt, dst)
         except Exception as exc:
-            self._record_tx_error(exc)
+            self._record_tx_error(exc, is_primary=True)
         if self.cfg.get("dual_tid", True) and not session_reset and time.monotonic() >= self._dual_tid_backoff_until:
             if self.sock_be is not None:
                 try:
                     self.sock_be.sendto(pkt, dst)
                 except Exception as exc:
-                    self._record_tx_error(exc)
+                    self._record_tx_error(exc, is_primary=False)
             else:
                 try:
                     self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)
                     self.sock.sendto(pkt, dst)
                 except Exception as exc:
-                    self._record_tx_error(exc)
+                    self._record_tx_error(exc, is_primary=False)
                 finally:
                     try:
                         self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)
@@ -962,32 +1011,7 @@ class VoxAudioSender:
 
     def run(self, max_duration_sec=None):
         self.running = True
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            # Cap kernel UDP TX buffer (~50 ms max) so Wi-Fi congestion during 80 Mbps YouTube
-            # bursts can NEVER queue 900 ms of stale audio FIFO packets inside SO_SNDBUF.
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 12288)
-        except Exception:
-            pass
-        try:
-            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)  # DSCP EF (AC_VO)
-        except Exception:
-            pass
-        self.sock.setblocking(False)
-
-        if self.cfg.get("dual_tid", True):
-            self.sock_be = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                # Tighter TX buffer on duplicate socket (~20 ms) so dup hits EAGAIN first and
-                # triggers dual_tid backoff (400 -> 200 pps) before the primary AC_VO stream stalls.
-                self.sock_be.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 6144)
-            except Exception:
-                pass
-            try:
-                self.sock_be.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)  # DSCP CS4 (AC_VI)
-            except Exception:
-                pass
-            self.sock_be.setblocking(False)
+        self._open_tx_sockets()
 
         # Initial synchronous volume query
         try:

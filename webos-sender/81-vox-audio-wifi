@@ -1,8 +1,11 @@
 #!/bin/sh
-# VOX Wi-Fi stability guard:
-# 1. Disable Realtek 88x2cu TX A-MPDU (keep RX A-MPDU at full speed) so a single
-#    dropped RF frame never stalls the router's Block Ack reorder buffer for 170-300 ms.
-# 2. Prevent P2P off-channel listening from dropping LAN audio packets.
+# VOX webOS Audio Sync Wi-Fi stability guard (v4 — ConnMan-safe, low-latency A-MPDU):
+# 1. Default mode (modern routers like TP-Link Deco): keep TX A-MPDU enabled so high-rate
+#    4K YouTube TCP ACKs don't choke the 8-slot rtl8822cu USB TX queue, but cap
+#    tx_max_agg_num=8 (vs default 64) for low-latency Block Ack windows.
+# 2. Legacy router fallback: touch /var/lib/webosbrew/disable-tx-ampdu to force
+#    ampdu_enable=0 and cleanly clear active BA sessions via connmanctl.
+# 3. Keep Wi-Fi Direct (p2p) disabled without hammering ConnMan/D-Bus.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 log=/tmp/vox-audio-wifi.log
 
@@ -12,8 +15,99 @@ log_msg() {
   mv -f "$log.new" "$log"
 }
 
+want_disable_ampdu() {
+  [ -f /var/lib/webosbrew/disable-tx-ampdu ]
+}
+
+enforce_ampdu() {
+  if want_disable_ampdu; then
+    [ -w /proc/net/wlan/wlan0/ampdu_enable ] || return 0
+    cur_ampdu=$(cat /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null)
+    if [ "$cur_ampdu" != "0" ]; then
+      if echo 0 > /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null; then
+        log_msg "Disabled 88x2cu TX A-MPDU (ampdu_enable=0)"
+      fi
+    fi
+  else
+    if [ -w /proc/net/wlan/wlan0/ampdu_enable ]; then
+      cur_ampdu=$(cat /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null)
+      if [ "$cur_ampdu" != "1" ]; then
+        if echo 1 > /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null; then
+          log_msg "Enabled 88x2cu TX A-MPDU (ampdu_enable=1)"
+        fi
+      fi
+    fi
+    if [ -w /proc/net/wlan/wlan0/tx_max_agg_num ]; then
+      cur_agg=$(cat /proc/net/wlan/wlan0/tx_max_agg_num 2>/dev/null)
+      case "$cur_agg" in
+        *0x08*) ;;
+        *)
+          if echo 8 > /proc/net/wlan/wlan0/tx_max_agg_num 2>/dev/null; then
+            log_msg "Capped 88x2cu TX A-MPDU aggregation to 8 frames (tx_max_agg_num=0x08)"
+          fi
+          ;;
+      esac
+    fi
+  fi
+}
+
+active_wifi_service() {
+  connmanctl services 2>/dev/null | awk '$1 ~ /^\*/ && $NF ~ /^wifi_/ { print $NF; exit }'
+}
+
+clear_ba_via_connman_if_needed() {
+  want_disable_ampdu || return 0
+  [ -r /proc/net/wlan/wlan0/all_sta_info ] || return 0
+  if ! awk '
+    /macaddr:/ { assoc = 0; tx_ampdu = 0 }
+    /^state=0x1,/ { assoc = 1 }
+    /^ampdu_enable = 1$/ { tx_ampdu = 1 }
+    assoc && tx_ampdu { found = 1; exit 0 }
+    END { exit !found }
+  ' /proc/net/wlan/wlan0/all_sta_info 2>/dev/null; then
+    return 0
+  fi
+
+  now_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+  [ $((now_up - last_reassoc)) -ge 180 ] || return 0
+
+  svc=$(active_wifi_service)
+  [ -n "$svc" ] || return 0
+
+  # Wait briefly if ConnMan is still in the middle of initial DHCP/online setup.
+  w=0
+  while [ "$w" -lt 10 ]; do
+    st=$(timeout 3 /usr/bin/luna-send -n 1 luna://com.webos.service.connectionmanager/getStatus '{}' </dev/null 2>/dev/null || true)
+    case "$st" in
+      *'"checkingInternet":false'*) break ;;
+    esac
+    w=$((w + 1))
+    sleep 1
+  done
+
+  last_reassoc=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+  log_msg "Active TX A-MPDU BA session detected; reconnecting via ConnMan ($svc)"
+  connmanctl disconnect "$svc" >/dev/null 2>&1 || true
+  sleep 1
+  connmanctl connect "$svc" >/dev/null 2>&1 || true
+}
+
+disable_p2p_if_enabled() {
+  [ -f /var/lib/webosbrew/disable-wifi-direct ] || return 0
+  if connmanctl technologies 2>/dev/null | awk '
+    /^\/net\/connman\/technology\// { p2p = ($0 == "/net/connman/technology/p2p") }
+    p2p && /^[[:space:]]+Powered = True$/ { enabled = 1 }
+    END { exit !enabled }
+  '; then
+    if connmanctl disable p2p >/dev/null 2>&1; then
+      log_msg "Wi-Fi Direct disabled in ConnMan"
+    fi
+  fi
+}
+
 case "${1:-start}" in
   start)
+    enforce_ampdu
     flock -n /tmp/vox-audio-wifi.lock "$0" watch </dev/null >/dev/null 2>&1 &
     exit 0
     ;;
@@ -21,73 +115,31 @@ case "${1:-start}" in
   *) exit 0 ;;
 esac
 
-last_event=
-last_reassoc=0
-while sleep 4; do
-  if [ -w /proc/net/wlan/wlan0/ampdu_enable ]; then
-    cur_ampdu=$(cat /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null)
-    if [ "$cur_ampdu" != "0" ]; then
-      if echo 0 > /proc/net/wlan/wlan0/ampdu_enable 2>/dev/null; then
-        log_msg "Disabled 88x2cu TX A-MPDU (ampdu_enable=0)"
-      fi
-    fi
-    if [ -r /proc/net/wlan/wlan0/all_sta_info ] && awk '
-      /macaddr:/ { assoc = 0; tx_ampdu = 0 }
-      /^state=0x1,/ { assoc = 1 }
-      /^ampdu_enable = 1$/ { tx_ampdu = 1 }
-      assoc && tx_ampdu { found = 1; exit 0 }
-      END { exit !found }
-    ' /proc/net/wlan/wlan0/all_sta_info 2>/dev/null; then
-      now_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
-      if [ $((now_up - last_reassoc)) -ge 60 ] && \
-         wpa_cli -i wlan0 status 2>/dev/null | grep -qx 'wpa_state=COMPLETED'; then
-        last_reassoc=$now_up
-        if wpa_cli -i wlan0 reassociate >/dev/null 2>&1; then
-          log_msg "Reassociated wlan0 to clear active TX A-MPDU BA session"
-        fi
-      fi
-    fi
+last_reassoc=-999
+enforce_ampdu
+disable_p2p_if_enabled
+clear_ba_via_connman_if_needed
+
+prev_wall=$(date +%s 2>/dev/null || echo 0)
+prev_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+
+while sleep 60; do
+  now_wall=$(date +%s 2>/dev/null || echo 0)
+  now_up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+  d_wall=$((now_wall - prev_wall))
+  d_up=$((now_up - prev_up))
+  prev_wall=$now_wall
+  prev_up=$now_up
+
+  resumed=0
+  if [ $((d_wall - d_up)) -gt 15 ]; then
+    resumed=1
+    log_msg "Detected resume (wall_delta=${d_wall}s up_delta=${d_up}s); re-checking Wi-Fi guard"
   fi
 
-  if [ -f /var/lib/webosbrew/disable-wifi-direct ]; then
-    if connmanctl technologies 2>/dev/null | awk '
-      /^\/net\/connman\/technology\// { p2p = ($0 == "/net/connman/technology/p2p") }
-      p2p && /^[[:space:]]+Powered = True$/ { enabled = 1 }
-      END { exit !enabled }
-    '; then
-      if connmanctl disable p2p >/dev/null 2>&1; then
-        log_msg "Wi-Fi Direct disabled in ConnMan"
-      fi
-    fi
-    continue
-  fi
-
-  activity=$(stat -c '%Y' /var/run/vox-audio-active 2>/dev/null) || continue
-  now=$(date +%s)
-  age=$((now - activity))
-  [ "$age" -ge 0 ] && [ "$age" -lt 10 ] || continue
-
-  read -r uptime remainder < /proc/uptime
-  event=$(dmesg 2>/dev/null | awk -v uptime="$uptime" '
-    /ro_ch_handler\(p2p0\) ch:[0-9]+ duration:100,/ {
-      sub(/^[[:space:]]*\[[[:space:]]*/, "")
-      sub(/\].*$/, "")
-      if (uptime >= $0 && uptime - $0 <= 20) stamp = $0
-    }
-    END { if (stamp != "") print stamp }
-  ')
-  [ -n "$event" ] && [ "$event" != "$last_event" ] || continue
-  last_event=$event
-
-  wpa_cli -i wlan0 status 2>/dev/null | grep -qx 'wpa_state=COMPLETED' || continue
-  wpa_cli -i p2p0 status 2>/dev/null | grep -qx 'wpa_state=DISCONNECTED' || continue
-  # An established group can have a separate virtual interface.
-  wpa_cli -i p2p0 interface 2>/dev/null | grep -q '^p2p-' && continue
-
-  if [ "$(wpa_cli -i p2p0 p2p_ext_listen 2>/dev/null)" = OK ]; then
-    tail -19 "$log" > "$log.new" 2>/dev/null
-    printf '%s Wi-Fi Direct background listening stopped (kernel time %s)\n' \
-      "$(date -u +%FT%TZ)" "$event" >> "$log.new"
-    mv -f "$log.new" "$log"
+  enforce_ampdu
+  if [ "$resumed" -eq 1 ]; then
+    disable_p2p_if_enabled
+    clear_ba_via_connman_if_needed
   fi
 done
