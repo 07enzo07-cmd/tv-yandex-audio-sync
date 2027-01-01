@@ -964,7 +964,9 @@ class VoxAudioSender:
         self.running = True
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+            # Cap kernel UDP TX buffer (~50 ms max) so Wi-Fi congestion during 80 Mbps YouTube
+            # bursts can NEVER queue 900 ms of stale audio FIFO packets inside SO_SNDBUF.
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 12288)
         except Exception:
             pass
         try:
@@ -976,7 +978,9 @@ class VoxAudioSender:
         if self.cfg.get("dual_tid", True):
             self.sock_be = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.sock_be.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                # Tighter TX buffer on duplicate socket (~20 ms) so dup hits EAGAIN first and
+                # triggers dual_tid backoff (400 -> 200 pps) before the primary AC_VO stream stalls.
+                self.sock_be.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 6144)
             except Exception:
                 pass
             try:
