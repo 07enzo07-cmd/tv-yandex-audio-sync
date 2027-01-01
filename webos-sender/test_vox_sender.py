@@ -340,6 +340,32 @@ class TestVoxAudioSenderV3(unittest.TestCase):
         self.assertFalse(ctrl.ensure_for_output("tv_speaker"))
         self.assertEqual(writes, [(64, 74)])
 
+    def test_dual_tid_backoff_on_tx_errors(self):
+        sender = VoxAudioSender(conf_path="/nonexistent")
+        primary_calls = []
+        dup_calls = []
+
+        class FakePrimary:
+            def sendto(self, pkt, dst):
+                primary_calls.append(len(pkt))
+
+        class FailingDup:
+            def sendto(self, pkt, dst):
+                dup_calls.append(len(pkt))
+                if len(dup_calls) <= 3:
+                    raise OSError(105, "No buffer space available")
+
+        sender.sock = FakePrimary()
+        sender.sock_be = FailingDup()
+        pkt = b"SYN3" + b"\x00" * 16
+        # First 3 packets trigger 3 ENOBUFS errors on dup -> backs off dual_tid for 30s
+        for _ in range(6):
+            sender.send_audio_packet(pkt)
+        self.assertEqual(len(primary_calls), 6)
+        self.assertEqual(len(dup_calls), 3)
+        self.assertEqual(sender.tx_errors, 3)
+        self.assertEqual(sender.last_tx_errno, 105)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,10 +194,11 @@ func (p *Player) startDevice(hwMode bool, targetDelayMs int, stockDmix bool) err
 			"-",
 		}
 	} else if stockDmix {
-		// Stock Yandex Station Mini 2 dmix (7680/960): use 3840/960 (80 ms buf, 20 ms period = 4x SYN3 frames)
+		// Stock Yandex Station Mini 2 dmix (7680/960): use 2880/960 (60 ms buf = 3x 20 ms periods)
+		// so H ≈ 92 ms and targetQ stays ~43 ms at dst=135 ms (well above 21.3 ms 4KB pipe).
 		args = []string{
 			"-D", "default",
-			"--buffer-size=3840",
+			"--buffer-size=2880",
 			"--period-size=960",
 			"-R", "40000",
 			"-t", "raw",
@@ -664,7 +665,7 @@ func aplayStartupPrefillMs(hwMode, stockDmix bool, targetDelayMs int) float64 {
 		return 0
 	}
 	if stockDmix {
-		return 80.0 // --buffer-size=3840 (80 ms)
+		return 60.0 // --buffer-size=2880 (60 ms)
 	}
 	if dmixAplayBufferFrames(targetDelayMs) >= 1920 {
 		return 40.0 // --buffer-size=1920 (40 ms)
@@ -824,7 +825,7 @@ func main() {
 
 	dmixLabel := "1920/480"
 	if stockDmix {
-		dmixLabel = "stock-7680/960(aplay-3840/960)"
+		dmixLabel = "stock-7680/960(aplay-2880/960)"
 	}
 	logf("[station-rx] v3.2 burst recovery started on UDP4 %s | closed_loop=%t tv_actuator=%t init_delay=%d ms bass_boost=%.2f (dmix=%s, hw:0,0 H_min=%.0f/Q_min=%.0f ms)\n",
 		addr.String(), closedLoop, tvActEnabled, initialDelay, initialBassStrength, dmixLabel, hwAlsaBaseMs, hwMinQMs)

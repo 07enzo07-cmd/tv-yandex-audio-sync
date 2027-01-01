@@ -931,8 +931,8 @@ func TestAplayStartupPrefillMs(t *testing.T) {
 	if got := aplayStartupPrefillMs(true, true, 70); got != 0 {
 		t.Fatalf("hw mode prefill = %.1f, want 0", got)
 	}
-	if got := aplayStartupPrefillMs(false, true, 142); got != 80.0 {
-		t.Fatalf("stock dmix prefill = %.1f, want 80.0", got)
+	if got := aplayStartupPrefillMs(false, true, 142); got != 60.0 {
+		t.Fatalf("stock dmix prefill = %.1f, want 60.0", got)
 	}
 	if got := aplayStartupPrefillMs(false, false, 142); got != 40.0 {
 		t.Fatalf("lowlat dmix (1920) prefill = %.1f, want 40.0", got)

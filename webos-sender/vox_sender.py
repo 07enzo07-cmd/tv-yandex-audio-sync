@@ -466,6 +466,10 @@ class VoxAudioSender:
         self.sacks_received = 0
         self.silence_pauses = 0
         self.tx_errors = 0
+        self.last_tx_errno = 0
+        self._tx_err_window_start = 0.0
+        self._tx_err_window_count = 0
+        self._dual_tid_backoff_until = 0.0
 
         self.sock = None
         self.sock_be = None
@@ -579,31 +583,55 @@ class VoxAudioSender:
         )
         return header + pcm_chunk
 
-    def send_audio_packet(self, pkt, session_reset=False):
-        """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_BE (0x00).
+    def _record_tx_error(self, exc):
+        self.tx_errors += 1
+        err_no = getattr(exc, "errno", 0) or 0
+        if err_no:
+            self.last_tx_errno = err_no
+        now = time.monotonic()
+        if now - self._tx_err_window_start > 1.0:
+            self._tx_err_window_start = now
+            self._tx_err_window_count = 1
+        else:
+            self._tx_err_window_count += 1
+        # If the 8-slot rtl8822cu USB TX queue overflows (>=3 sendto errors within 1 s),
+        # suspend dual_tid duplication for 30 s to cut TX frame rate in half (400 -> 200 pps).
+        if self._tx_err_window_count >= 3 and self.cfg.get("dual_tid", True):
+            was_backed_off = now < self._dual_tid_backoff_until
+            self._dual_tid_backoff_until = now + 30.0
+            if not was_backed_off:
+                print(
+                    f"[!] TX queue pressure (errno={self.last_tx_errno}, {self._tx_err_window_count} errs/s) "
+                    f"-> pausing dual_tid duplication for 30s (400 -> 200 pps)",
+                    flush=True,
+                )
 
-        Uses a dedicated secondary UDP socket pre-set to IP_TOS=0x00 (zero per-packet
+    def send_audio_packet(self, pkt, session_reset=False):
+        """Send SYN3 audio packet on AC_VO (0xB8) and optionally duplicate on AC_VI (0x80).
+
+        Uses a dedicated secondary UDP socket pre-set to SECONDARY_IP_TOS (zero per-packet
         setsockopt syscalls and zero TOS race with the SACK/TVAP listener thread).
+        Automatically backs off duplication for 30 s if sendto() hits TX buffer overflow.
         """
         if not self.sock:
             return
         dst = (self.station_ip, self.station_port)
         try:
             self.sock.sendto(pkt, dst)
-        except Exception:
-            self.tx_errors += 1
-        if self.cfg.get("dual_tid", True) and not session_reset:
+        except Exception as exc:
+            self._record_tx_error(exc)
+        if self.cfg.get("dual_tid", True) and not session_reset and time.monotonic() >= self._dual_tid_backoff_until:
             if self.sock_be is not None:
                 try:
                     self.sock_be.sendto(pkt, dst)
-                except Exception:
-                    self.tx_errors += 1
+                except Exception as exc:
+                    self._record_tx_error(exc)
             else:
                 try:
                     self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, SECONDARY_IP_TOS)
                     self.sock.sendto(pkt, dst)
-                except Exception:
-                    self.tx_errors += 1
+                except Exception as exc:
+                    self._record_tx_error(exc)
                 finally:
                     try:
                         self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, PRIMARY_IP_TOS)
@@ -1126,7 +1154,7 @@ class VoxAudioSender:
                             pps = self.packets_sent / elapsed if elapsed > 0 else 0
                             st_name = STATE_NAMES.get(self.live_state, str(self.live_state))
                             tx_str = "STREAMING" if is_transmitting else "IDLE_PAUSED"
-                            err_suffix = f" tx_err={self.tx_errors}" if self.tx_errors > 0 else ""
+                            err_suffix = f" tx_err={self.tx_errors}(e={self.last_tx_errno})" if self.tx_errors > 0 else ""
                             print(
                                 f"[{tx_str}] TX={self.packets_sent} ({pps:.1f} pps, RMS={rms}{err_suffix}) | "
                                 f"App={self.foreground_app_id or '-'} LowLat={int(self.low_latency_mode)} "

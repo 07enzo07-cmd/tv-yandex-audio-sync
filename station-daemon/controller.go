@@ -23,12 +23,14 @@ const (
 	defaultMinQMs       = 15.0
 	defaultMinStationMs = 40
 
-	// Stock Yandex Station Mini 2 dmix (7680/960, aplay 3840/960 = 80 ms buf, 20 ms period):
-	// immune to ALSA xruns under background CPU load; measured H ≈ 112 ms, auto-uses hw:0,0 when L_tv < 125 ms.
-	stockDmixAlsaBaseMs   = 112.0
-	stockDmixMinStationMs = 127
-	stockDmixHwTriggerMs  = 125.0
-	stockDmixMaxCalibHMs  = 130.0
+	// Stock Yandex Station Mini 2 dmix (7680/960, aplay 2880/960 = 60 ms buf / 3x 20 ms periods):
+	// leaves ~43 ms of Go+pipe queue headroom at dst=135 ms (vs 21 ms with 3840) so 20 ms
+	// periods never starve the 4 KB pipe (21.3 ms). Measured H ≈ 92 ms, auto-uses hw:0,0 < 115 ms.
+	stockDmixAlsaBaseMs   = 92.0
+	stockDmixMinQMs       = 26.0
+	stockDmixMinStationMs = 118
+	stockDmixHwTriggerMs  = 115.0
+	stockDmixMaxCalibHMs  = 115.0
 
 	// Direct ALSA playback retains a 5 ms period and leaves room for capture/network jitter.
 	hwPeriodMs          = 5
@@ -177,6 +179,13 @@ func (c *SyncController) dmixAlsaBaseMsLocked() float64 {
 	return defaultAlsaBaseMs
 }
 
+func (c *SyncController) dmixMinQMsLocked() float64 {
+	if c.stockDmixMode {
+		return stockDmixMinQMs
+	}
+	return defaultMinQMs
+}
+
 func (c *SyncController) dmixMinStationMsLocked() int {
 	if c.stockDmixMode {
 		return stockDmixMinStationMs
@@ -200,6 +209,7 @@ func (c *SyncController) SetStockDmixMode(enabled bool) {
 	c.stockDmixMode = enabled
 	if !c.lowLatencyHwMode {
 		c.alsaBaseMs = c.dmixAlsaBaseMsLocked()
+		c.minQMs = c.dmixMinQMsLocked()
 		c.minStationMs = c.dmixMinStationMsLocked()
 		if c.dstMs < c.minStationMs {
 			c.dstMs = c.minStationMs
@@ -397,7 +407,7 @@ func (c *SyncController) HandleAcquireResult(res AcousticResult, now time.Time) 
 		c.driftIntegral = 0
 		c.driftPpm = 0
 		c.alsaBaseMs = c.dmixAlsaBaseMsLocked()
-		c.minQMs = defaultMinQMs
+		c.minQMs = c.dmixMinQMsLocked()
 		c.minStationMs = c.dmixMinStationMsLocked()
 	}
 
